@@ -108,8 +108,11 @@ export async function handleWebRoute(request: Request, env: Env): Promise<Respon
   const pathname = url.pathname;
 
   // 0. Favicon
-  if ((pathname === "/favicon.svg" || pathname === "/favicon.ico") && request.method === "GET") {
-    return new Response(FAVICON_SVG, {
+  if (
+    (pathname === "/favicon.svg" || pathname === "/favicon.ico") &&
+    (request.method === "GET" || request.method === "HEAD")
+  ) {
+    return new Response(request.method === "HEAD" ? null : FAVICON_SVG, {
       status: 200,
       headers: {
         "Content-Type": "image/svg+xml; charset=utf-8",
