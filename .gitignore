@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+dist/
+*.egg-info/
+
+# Node / Cloudflare Workers
+node_modules/
+.wrangler/
+.dev.vars
+
+# Secrets & local Garmin tokens
+.env
+.env.*
+!.env.example
+syncer/tokens/
+garmin_tokens.json
+oauth1_token.json
+oauth2_token.json
+*.db
+*.sqlite

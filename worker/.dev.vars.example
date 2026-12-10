@@ -1,0 +1,19 @@
+# Copy to .dev.vars for `wrangler dev` local testing
+# Production secrets must be uploaded via `npx wrangler secret put <NAME>`
+
+# Single-owner passcode shown on the /authorize OAuth consent page
+OWNER_PASSWORD=replace-with-strong-passcode
+
+# Secret used to sign consent-remember cookies (32+ random chars)
+COOKIE_ENCRYPTION_KEY=replace-with-32-plus-char-random-secret
+
+# Shared HMAC secret between garmin-cn-syncer and Worker /internal/*
+INGEST_SECRET=replace-with-32-plus-char-random-ingest-secret
+
+# Optional Personal Access Token for direct Bearer auth (Gemini CLI / Antigravity / scripts)
+PAT_TOKEN=replace-with-optional-long-random-pat
+
+# Override for local dev
+MCP_RESOURCE=http://localhost:8787/mcp
+MCP_ISSUER=http://localhost:8787
+ALLOW_LOCAL_WEBHOOKS=true

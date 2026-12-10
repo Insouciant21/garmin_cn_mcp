@@ -1,0 +1,47 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "garmin-cn-mcp",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-07-28",
+  "compatibility_flags": ["global_fetch_strictly_public"],
+  "observability": {
+    "enabled": true
+  },
+  "routes": [
+    { "pattern": "garmin.moeblue.top", "custom_domain": true }
+  ],
+  "vars": {
+    "MCP_RESOURCE": "https://garmin.moeblue.top/mcp",
+    "MCP_ISSUER": "https://garmin.moeblue.top",
+    "TIMEZONE": "Asia/Shanghai",
+    "ALLOW_LOCAL_WEBHOOKS": "false",
+    "SYNC_AUTH_URL": "https://garmin-auth.moeblue.top"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "garmin-cn-mcp",
+      "database_id": "b2dd1cbb-228f-4694-8f23-107c0bfeb5e1",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "OAUTH_KV",
+      "id": "af599e0229ac47ea9c62b0ae43f6e732"
+    }
+  ],
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["WebhookDispatcherDO"]
+    },
+    {
+      "tag": "v2",
+      "deleted_classes": ["WebhookDispatcherDO"]
+    }
+  ],
+  "triggers": {
+    "crons": ["0 */6 * * *"]
+  }
+}
