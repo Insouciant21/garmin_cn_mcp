@@ -1,0 +1,397 @@
+import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { describe, expect, it } from "vitest";
+import { computeAerobicDecoupling, detectTrainingAlerts } from "../src/analytics";
+import {
+  decryptSecret,
+  encryptSecret,
+  hashPassword,
+  hmacSha256Hex,
+  sha256Hex,
+  signStandardWebhook,
+  toBase64,
+  verifyPassword,
+} from "../src/crypto";
+import { emitMcpEvent, validateCallbackUrl } from "../src/events/mcp-events";
+import { handleInternalRoute } from "../src/internal/routes";
+import { handleMcpHttpRequest } from "../src/mcp/handler";
+import {
+  acceptInviteAndCreateUser,
+  authenticateUser,
+  createInviteLink,
+  getUserDecryptedGarminTokens,
+  resolveUserByPat,
+  rotateUserPat,
+  saveUserGarminTokens,
+  wipeUserGarminData,
+} from "../src/users";
+import type { AuthProps, Env } from "../src/types";
+
+/** Real SQLite D1 test double running BOTH 0001_init.sql and 0002_multitenant.sql. */
+function createSqliteD1(): D1Database {
+  const sqlite = new DatabaseSync(":memory:");
+  const m1 = readFileSync(new URL("../migrations/0001_init.sql", import.meta.url), "utf8");
+  const m2 = readFileSync(new URL("../migrations/0002_multitenant.sql", import.meta.url), "utf8");
+  sqlite.exec(m1);
+  sqlite.exec(m2);
+
+  const makeStmt = (sql: string, boundArgs: unknown[] = []): D1PreparedStatement =>
+    ({
+      bind(...values: unknown[]) {
+        return makeStmt(sql, values);
+      },
+      async first<T = Record<string, unknown>>(colName?: string): Promise<T | null> {
+        const row = sqlite.prepare(sql).get(...(boundArgs as never[])) as
+          | Record<string, unknown>
+          | undefined;
+        if (!row) return null;
+        if (colName) return (row[colName] as T) ?? null;
+        return row as T;
+      },
+      async run<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+        const info = sqlite.prepare(sql).run(...(boundArgs as never[]));
+        return {
+          results: [],
+          success: true,
+          meta: {
+            changed_db: info.changes > 0,
+            changes: Number(info.changes),
+            duration: 0,
+            last_row_id: Number(info.lastInsertRowid ?? 0),
+            rows_read: 0,
+            rows_written: Number(info.changes),
+            size_after: 0,
+          },
+        };
+      },
+      async all<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+        const rows = sqlite.prepare(sql).all(...(boundArgs as never[])) as T[];
+        return {
+          results: rows,
+          success: true,
+          meta: {
+            changed_db: false,
+            changes: 0,
+            duration: 0,
+            last_row_id: 0,
+            rows_read: rows.length,
+            rows_written: 0,
+            size_after: 0,
+          },
+        };
+      },
+    }) as unknown as D1PreparedStatement;
+
+  return {
+    prepare: (sql: string) => makeStmt(sql),
+    async batch<T = unknown>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]> {
+      const results: D1Result<T>[] = [];
+      for (const s of statements) {
+        results.push((await s.run()) as D1Result<T>);
+      }
+      return results;
+    },
+    async exec(query: string) {
+      sqlite.exec(query);
+      return { count: 1, duration: 0 };
+    },
+  } as unknown as D1Database;
+}
+
+function makeTestEnv(db: D1Database): Env {
+  return {
+    DB: db,
+    OAUTH_KV: {} as KVNamespace,
+    OAUTH_PROVIDER: {} as Env["OAUTH_PROVIDER"],
+    MCP_RESOURCE: "https://garmin.example.com/mcp",
+    MCP_ISSUER: "https://garmin.example.com",
+    TIMEZONE: "Asia/Shanghai",
+    ALLOW_LOCAL_WEBHOOKS: "false",
+    OWNER_PASSWORD: "super-secret-owner-pass",
+    COOKIE_ENCRYPTION_KEY: "0123456789abcdef0123456789abcdef",
+    TOKEN_ENCRYPTION_KEY: "fedcba9876543210fedcba9876543210",
+    INGEST_SECRET: "ingest-secret-test-key-32-chars!!",
+    PAT_TOKEN: "pat-owner-legacy-token",
+  };
+}
+
+const OWNER_AUTH: AuthProps = {
+  userId: "owner",
+  authMethod: "oauth",
+  clientId: "chatgpt-dots",
+};
+
+async function signedInternalCall(env: Env, path: string, method: string, bodyObj?: unknown) {
+  const rawBody = bodyObj === undefined ? "" : JSON.stringify(bodyObj);
+  const ts = String(Math.floor(Date.now() / 1000));
+  const bodyHash = await sha256Hex(rawBody);
+  const sig = await hmacSha256Hex(env.INGEST_SECRET, `${ts}.${method}.${path}.${bodyHash}`);
+  const req = new Request(`https://garmin.example.com${path}`, {
+    method,
+    headers: {
+      "Content-Type": "application/json",
+      "X-Ingest-Timestamp": ts,
+      "X-Ingest-Signature": `v1=${sig}`,
+    },
+    body: method === "GET" ? undefined : rawBody,
+  });
+  const pending: Promise<unknown>[] = [];
+  const ctx = {
+    waitUntil(p: Promise<unknown>) {
+      pending.push(p);
+    },
+    passThroughOnException() {},
+  } as unknown as ExecutionContext;
+
+  const resp = await handleInternalRoute(req, env, ctx);
+  await Promise.all(pending);
+  return resp;
+}
+
+async function mcpRpc(
+  env: Env,
+  auth: AuthProps,
+  method: string,
+  params: Record<string, unknown> = {},
+  fetchImpl?: typeof fetch,
+) {
+  const resp = await handleMcpHttpRequest(
+    new Request("https://garmin.example.com/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "MCP-Protocol-Version": "2026-07-28" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    }),
+    env,
+    auth,
+    fetchImpl,
+  );
+  return { status: resp.status, json: (await resp.json()) as Record<string, any> };
+}
+
+describe("Crypto primitives (PBKDF2 + AES-256-GCM)", () => {
+  it("hashes and verifies passwords with random salt", async () => {
+    const h1 = await hashPassword("MyStrongPass123!");
+    const h2 = await hashPassword("MyStrongPass123!");
+    expect(h1).not.toBe(h2);
+    expect(await verifyPassword("MyStrongPass123!", h1)).toBe(true);
+    expect(await verifyPassword("wrong", h1)).toBe(false);
+  });
+
+  it("encrypts and decrypts Garmin tokens JSON via AES-256-GCM", async () => {
+    const secret = '{"di_token":"abc","di_refresh_token":"xyz"}';
+    const enc = await encryptSecret("master-key-32-chars-minimum-1234", secret);
+    expect(enc.startsWith("v1:")).toBe(true);
+    expect(enc).not.toContain("abc");
+    const dec = await decryptSecret("master-key-32-chars-minimum-1234", enc);
+    expect(dec).toBe(secret);
+  });
+});
+
+describe("Garmin CN MCP analytics", () => {
+  it("computes aerobic decoupling and detects alerts", () => {
+    const result = computeAerobicDecoupling([
+      { index: 1, duration_s: 300, avg_speed_mps: 3.5, avg_hr: 145 },
+      { index: 2, duration_s: 300, avg_speed_mps: 3.5, avg_hr: 148 },
+      { index: 3, duration_s: 300, avg_speed_mps: 3.4, avg_hr: 162 },
+      { index: 4, duration_s: 300, avg_speed_mps: 3.35, avg_hr: 168 },
+    ]);
+    expect(result!.decoupling_pct).toBeGreaterThan(10);
+
+    const alerts = detectTrainingAlerts(
+      [
+        { date: "2026-12-10", hrv_last_night_ms: 42, hrv_baseline_low_ms: 55, hrv_status: "LOW", acwr_ratio: 1.62, resting_hr: 58 } as never,
+        { date: "2026-12-09", hrv_last_night_ms: 45, hrv_baseline_low_ms: 55, hrv_status: "LOW", resting_hr: 49 } as never,
+        { date: "2026-12-08", hrv_last_night_ms: 48, hrv_baseline_low_ms: 55, hrv_status: "LOW", resting_hr: 48 } as never,
+      ],
+      [{ gear_uuid: "shoe-1", display_name: "Vaporfly 3", status: "active", max_distance_m: 500000, total_distance_m: 480000 } as never],
+    );
+    expect(alerts.map((a) => a.alert_type)).toEqual(
+      expect.arrayContaining(["hrv_sustained_drop", "high_acwr_overload", "gear_mileage_warning"]),
+    );
+  });
+});
+
+describe("Multi-tenant Family & Friends isolation (invites, encrypted tokens, MCP tools & Events)", () => {
+  it("enforces single-use invites, per-user encrypted tokens, and strict data & webhook isolation", async () => {
+    const db = createSqliteD1();
+    const env = makeTestEnv(db);
+
+    // 1. Owner creates a private invite link for Alice
+    const invite = await createInviteLink(db, "owner", "Alice", "Tennis buddy");
+    const alice = await acceptInviteAndCreateUser(db, invite.rawToken, {
+      username: "alice@example.com",
+      displayName: "Alice",
+      password: "alice-password-123",
+    });
+    expect(alice.role).toBe("member");
+    expect(alice.user_id).toMatch(/^usr_/);
+
+    // Reuse of the same invite must fail
+    await expect(
+      acceptInviteAndCreateUser(db, invite.rawToken, {
+        username: "bob",
+        displayName: "Bob",
+        password: "bob-password-123",
+      }),
+    ).rejects.toThrow();
+
+    // Auth check for both owner and Alice
+    expect((await authenticateUser(env, "owner", env.OWNER_PASSWORD))?.user_id).toBe("owner");
+    expect((await authenticateUser(env, "alice@example.com", "alice-password-123"))?.user_id).toBe(
+      alice.user_id,
+    );
+    expect(await authenticateUser(env, "alice@example.com", "wrong")).toBeNull();
+
+    // Per-user PATs map strictly to their respective users
+    const alicePat = await rotateUserPat(db, alice.user_id);
+    expect((await resolveUserByPat(env, env.PAT_TOKEN!))?.user_id).toBe("owner");
+    expect((await resolveUserByPat(env, alicePat.rawToken))?.user_id).toBe(alice.user_id);
+
+    // Encrypted Garmin token round-trip
+    await saveUserGarminTokens(env, alice.user_id, {
+      isCn: false,
+      garminEmail: "alice@garmin.com",
+      rawTokensJson: '{"di_token":"alice-secret-token"}',
+    });
+    const decrypted = await getUserDecryptedGarminTokens(env, alice.user_id);
+    expect(decrypted?.is_cn).toBe(false);
+    expect(decrypted?.tokens_json).toBe('{"di_token":"alice-secret-token"}');
+
+    // 2. Ingest activities for Owner and Alice independently
+    await signedInternalCall(env, "/internal/ingest", "POST", {
+      user_id: "owner",
+      synced_at: "2026-12-10T03:00:00Z",
+      is_backfill: true,
+      activities: [
+        {
+          activity_id: "act_owner_1",
+          start_time_utc: "2026-12-10T01:00:00Z",
+          activity_name: "Owner Tennis",
+          sport_type: "tennis_v2",
+          parent_sport_type: "racket_sports",
+          duration_s: 3600,
+        },
+      ],
+    });
+    await signedInternalCall(env, "/internal/ingest", "POST", {
+      user_id: alice.user_id,
+      synced_at: "2026-12-10T03:05:00Z",
+      is_backfill: true,
+      activities: [
+        {
+          activity_id: "act_alice_1",
+          start_time_utc: "2026-12-10T02:00:00Z",
+          activity_name: "Alice Swim",
+          sport_type: "lap_swimming",
+          parent_sport_type: "swimming",
+          duration_s: 2400,
+        },
+      ],
+    });
+
+    const ALICE_AUTH: AuthProps = { userId: alice.user_id, authMethod: "oauth", clientId: "dot-alice" };
+
+    // 3. Verify Alice cannot see Owner's activity or detail
+    const aliceActs = JSON.parse(
+      (await mcpRpc(env, ALICE_AUTH, "tools/call", { name: "list_activities", arguments: {} }))
+        .json.result.content[0].text,
+    );
+    expect(aliceActs.activities).toHaveLength(1);
+    expect(aliceActs.activities[0].activity_id).toBe("act_alice_1");
+
+    const crossDetail = JSON.parse(
+      (
+        await mcpRpc(env, ALICE_AUTH, "tools/call", {
+          name: "get_activity_detail",
+          arguments: { activity_id: "act_owner_1" },
+        })
+      ).json.result.content[0].text,
+    );
+    expect(crossDetail.found).toBe(false);
+
+    // 4. Verify MCP Events webhook isolation between Owner and Alice
+    const whSecret = `whsec_${toBase64(new TextEncoder().encode("0123456789abcdef0123456789abcdef"))}`;
+    const receivedUrls: string[] = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const rawBody = String(init?.body ?? "");
+      const headers = init?.headers as Record<string, string>;
+      const expectedSig = await signStandardWebhook(
+        whSecret,
+        headers["webhook-id"]!,
+        headers["webhook-timestamp"]!,
+        rawBody,
+      );
+      expect(headers["webhook-signature"]).toBe(expectedSig);
+      const parsed = JSON.parse(rawBody) as Record<string, unknown>;
+      if (parsed.type === "verification") {
+        return Response.json({ challenge: parsed.challenge });
+      }
+      receivedUrls.push(String(input));
+      return new Response(null, { status: 200 });
+    };
+
+    const ownerSub = await mcpRpc(
+      env,
+      OWNER_AUTH,
+      "events/subscribe",
+      {
+        name: "garmin.workout.completed",
+        arguments: {},
+        delivery: { mode: "webhook", url: "https://connectors.api.openai.com/owner", secret: whSecret },
+      },
+      mockFetch,
+    );
+    await mcpRpc(
+      env,
+      ALICE_AUTH,
+      "events/subscribe",
+      {
+        name: "garmin.workout.completed",
+        arguments: {},
+        delivery: { mode: "webhook", url: "https://connectors.api.openai.com/alice", secret: whSecret },
+      },
+      mockFetch,
+    );
+
+    // Emit event for Owner -> ONLY Owner's Dot receives it
+    const ownerEmit = await emitMcpEvent(
+      env,
+      "owner",
+      "garmin.workout.completed",
+      "workout:owner_live",
+      { activity_id: "owner_live", sport_type: "tennis_v2", duration_min: 60 },
+      mockFetch,
+    );
+    expect(ownerEmit.delivered).toBe(1);
+    expect(receivedUrls).toEqual(["https://connectors.api.openai.com/owner"]);
+
+    // Alice trying to unsubscribe Owner's subscriptionId must NOT revoke Owner's subscription
+    await mcpRpc(env, ALICE_AUTH, "events/unsubscribe", {
+      subscriptionId: ownerSub.json.result.subscriptionId,
+    });
+    const ownerEmit2 = await emitMcpEvent(
+      env,
+      "owner",
+      "garmin.workout.completed",
+      "workout:owner_live_2",
+      { activity_id: "owner_live_2", sport_type: "tennis_v2", duration_min: 60 },
+      mockFetch,
+    );
+    expect(ownerEmit2.delivered).toBe(1);
+
+    // 5. Alice wiping all her data leaves Owner's data 100% untouched
+    await wipeUserGarminData(db, alice.user_id);
+    const ownerActsAfterWipe = JSON.parse(
+      (await mcpRpc(env, OWNER_AUTH, "tools/call", { name: "list_activities", arguments: {} }))
+        .json.result.content[0].text,
+    );
+    expect(ownerActsAfterWipe.activities).toHaveLength(1);
+    expect(ownerActsAfterWipe.activities[0].activity_id).toBe("act_owner_1");
+  });
+
+  it("rejects private/local callback URLs", () => {
+    expect(() => validateCallbackUrl("http://example.com/hook", false)).toThrow();
+    expect(() => validateCallbackUrl("https://10.0.0.1/hook", false)).toThrow();
+    expect(() => validateCallbackUrl("https://connectors.api.openai.com/webhook", false)).not.toThrow();
+  });
+});
