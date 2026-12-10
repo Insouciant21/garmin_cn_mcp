@@ -18,7 +18,7 @@ import {
   wipeUserGarminData,
 } from "../users";
 import type { Env } from "../types";
-import { esc, ICONS, renderAppShell, renderAuthShell, renderGaugeRing } from "./theme";
+import { esc, FAVICON_SVG, ICONS, renderAppShell, renderAuthShell, renderGaugeRing } from "./theme";
 
 function redirect(location: string, cookie?: string): Response {
   const headers = new Headers({ Location: location });
@@ -106,6 +106,17 @@ export async function handleWebRoute(request: Request, env: Env): Promise<Respon
   const url = new URL(request.url);
   const isHttps = url.protocol === "https:";
   const pathname = url.pathname;
+
+  // 0. Favicon
+  if ((pathname === "/favicon.svg" || pathname === "/favicon.ico") && request.method === "GET") {
+    return new Response(FAVICON_SVG, {
+      status: 200,
+      headers: {
+        "Content-Type": "image/svg+xml; charset=utf-8",
+        "Cache-Control": "public, max-age=86400",
+      },
+    });
+  }
 
   // 1. Landing page
   if (pathname === "/") {
