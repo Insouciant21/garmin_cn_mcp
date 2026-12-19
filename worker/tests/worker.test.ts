@@ -284,6 +284,7 @@ describe("Multi-tenant Family & Friends isolation (invites, encrypted tokens, MC
     });
     await signedInternalCall(env, "/internal/ingest", "POST", {
       user_id: alice.user_id,
+      token_version: decrypted!.token_version,
       synced_at: "2026-12-10T03:05:00Z",
       is_backfill: true,
       activities: [
@@ -487,6 +488,70 @@ describe("Multi-tenant Family & Friends isolation (invites, encrypted tokens, MC
     expect(await db.prepare("SELECT * FROM daily_metrics").first()).toBeNull();
     expect((await getUserDecryptedGarminTokens(env, "owner"))?.tokens_json).toBeNull();
     expect(await isSyncRequestActive(db, queued.id, "owner")).toBe(false);
+  });
+
+  it("rejects a scheduled batch wiped immediately before the write transaction", async () => {
+    const db = createSqliteD1();
+    const env = makeTestEnv(db);
+    const invite = await createInviteLink(db, "owner", "Member", "test");
+    const member = await acceptInviteAndCreateUser(db, invite.rawToken, {
+      username: "member", displayName: "Member", password: "member-password",
+    });
+    const userId = member.user_id;
+    await saveUserGarminTokens(env, userId, { isCn: true, rawTokensJson: "before" });
+    const version = (await getUserDecryptedGarminTokens(env, userId))!.token_version;
+    const original = db.batch.bind(db);
+    db.batch = async (statements) => {
+      db.batch = original;
+      await wipeUserGarminData(db, userId);
+      return original(statements);
+    };
+    const synced = new Date().toISOString();
+    const response = await signedInternalCall(env, "/internal/ingest", "POST", {
+      user_id: userId, synced_at: synced, token_version: version, refreshed_tokens_json: "obsolete",
+      activities: [{ activity_id: "old", sport_type: "running", start_time_utc: synced }],
+      daily_metrics: [{ date: "2026-12-19", sleep_score: 90 }],
+      body_measurements: [{ date: "2026-12-19", measured_at_utc: synced, weight_kg: 70 }],
+      gear: [{ gear_uuid: "old", display_name: "old" }],
+    });
+    expect(response.status).toBe(409);
+    const status = await signedInternalCall(env, "/internal/syncer-status", "POST", {
+      user_id: userId, token_version: version, token_status: "error",
+    });
+    expect(status.status).toBe(409);
+    for (const table of ["activities", "daily_metrics", "body_measurements", "gear", "mcp_events_log"]) {
+      expect(await db.prepare(`SELECT * FROM ${table} WHERE user_id = ?`).bind(userId).first()).toBeNull();
+    }
+    expect(await db.prepare("SELECT * FROM users WHERE user_id = ?").bind(userId).first()).toMatchObject({
+      garmin_token_status: "unlinked", garmin_last_sync_at: null, garmin_tokens_enc: null,
+    });
+  });
+
+  it("replaces an active backfill on rebind and rejects subsequent old chunks", async () => {
+    const db = createSqliteD1();
+    const env = makeTestEnv(db);
+    await saveUserGarminTokens(env, "owner", { isCn: true, rawTokensJson: "old" });
+    const old = await enqueueSyncRequest(db, "owner", "portal-bind", 365, "backfill");
+    await claimNextSyncRequest(db);
+    let version = (await getUserDecryptedGarminTokens(env, "owner"))!.token_version;
+    const push = (date: string) => signedInternalCall(env, "/internal/ingest", "POST", {
+      synced_at: new Date().toISOString(), is_backfill: true, sync_request_id: old.id,
+      token_version: version, refreshed_tokens_json: "refreshed", daily_metrics: [{ date }],
+    });
+    for (const date of ["2026-12-17", "2026-12-18"]) {
+      const response = await push(date);
+      expect(response.status).toBe(200);
+      version = (await response.json() as { token_version: string }).token_version;
+      expect(version).toBeTruthy();
+    }
+    await saveUserGarminTokens(env, "owner", { isCn: false, rawTokensJson: "new" });
+    const next = await enqueueSyncRequest(db, "owner", "portal-bind", 365, "backfill");
+    expect(next.deduplicated).toBe(false);
+    expect((await claimNextSyncRequest(db))?.id).toBe(next.id);
+    expect((await push("2026-12-19")).status).toBe(409);
+    expect(await db.prepare("SELECT * FROM daily_metrics WHERE date = '2026-12-19'").first()).toBeNull();
+    expect((await getUserDecryptedGarminTokens(env, "owner"))?.tokens_json).toBe("new");
+    expect(await isSyncRequestActive(db, next.id, "owner")).toBe(true);
   });
 
   it("returns only the token version written by each chunk and fences a wipe", async () => {

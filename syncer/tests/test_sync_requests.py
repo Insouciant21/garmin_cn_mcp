@@ -4,7 +4,7 @@ from unittest.mock import Mock
 import httpx
 import pytest
 
-from garmin_syncer.garmin_client import GarminRateLimitError
+from garmin_syncer.garmin_client import GarminAuthRequiredError, GarminRateLimitError
 from garmin_syncer.models import DailyMetricRecord, IngestBatch
 from garmin_syncer.sync_service import GarminSyncService
 from garmin_syncer.worker_client import SyncRequestLeaseLostError, WorkerClient
@@ -52,16 +52,31 @@ def test_lease_loss_interrupts_rate_limit_retry(service):
     sync.worker.push_ingest.assert_not_called()
 
 
-def test_conflict_stops_job_without_reporting_sync_error(service, monkeypatch):
+@pytest.mark.parametrize("job_id", ["job", None])
+def test_conflict_stops_job_without_reporting_sync_error(service, monkeypatch, job_id):
     sync, _ = service
     client = WorkerClient("https://worker.example", "test")
     monkeypatch.setattr(client._http, "post", Mock(return_value=httpx.Response(409)))
-    batch = IngestBatch(synced_at="2026-12-19T00:00:00Z", sync_request_id="job")
+    batch = IngestBatch(synced_at="2026-12-19T00:00:00Z", sync_request_id=job_id)
     sync.sync_once = Mock(side_effect=lambda **kwargs: client.push_ingest(batch))
     try:
-        sync._run_user_sync_safely("owner", sync_request_id="job")
+        sync._run_user_sync_safely("owner", sync_request_id=job_id)
         sync.sync_once.assert_called_once()
         sync.worker.report_status.assert_not_called()
         sync.worker.complete_sync_request.assert_not_called()
     finally:
         client.close()
+
+
+@pytest.mark.parametrize("error", [GarminRateLimitError, GarminAuthRequiredError, RuntimeError])
+def test_conflict_while_marking_failed_cancels_without_alert_or_backoff(service, error):
+    sync, _ = service
+    sync.sync_once = Mock(side_effect=error("failure"))
+    sync.worker.complete_sync_request.side_effect = SyncRequestLeaseLostError("old")
+    sync._send_alert = Mock()
+    sync._run_user_sync_safely("owner", sync_request_id="old")
+    sync.worker.complete_sync_request.assert_called_once_with("old", "failed", {"error": "failure"})
+    sync.worker.report_status.assert_not_called()
+    sync._send_alert.assert_not_called()
+    assert "owner" not in sync._backoff_by_user
+    assert "owner" not in sync._auth_alerted_users

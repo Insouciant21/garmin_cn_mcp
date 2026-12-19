@@ -21,6 +21,7 @@ import {
 import type { ActivityRow, DailyMetricRow, Env } from "../types";
 
 const StatusReportSchema = z.object({
+  token_version: z.string().max(128).nullish(),
   user_id: z.string().min(1).default("owner"),
   token_status: z.string().min(1),
   last_error: z.string().nullable().optional(),
@@ -139,7 +140,7 @@ export async function handleInternalRoute(
       : undefined;
     const result = await upsertIngestBatch(env.DB, parsed.data, tz, refresh);
     if (!result) {
-      return Response.json({ error: "Sync request lease is no longer active" }, { status: 409 });
+      return Response.json({ error: "Garmin binding or sync request is no longer active" }, { status: 409 });
     }
 
     if (
@@ -255,12 +256,14 @@ export async function handleInternalRoute(
     if (!parsed.success) {
       return Response.json({ error: "Invalid status payload" }, { status: 400 });
     }
-    await updateUserSyncHealth(
+    const updated = await updateUserSyncHealth(
       env.DB,
       parsed.data.user_id,
       parsed.data.token_status,
       parsed.data.last_error ?? null,
+      parsed.data.token_version ?? null,
     );
+    if (!updated) return Response.json({ error: "Garmin binding changed" }, { status: 409 });
     return Response.json({ ok: true });
   }
 

@@ -46,6 +46,7 @@ class GarminSyncService:
         self._backoff_by_user: dict[str, int] = {}
         self._auth_alerted_users: set[str] = set()
         self._stop_requested = False
+        self._sync_token_version: str | None = None
 
     def _local_today(self, tz_name: str) -> date:
         try:
@@ -87,10 +88,11 @@ class GarminSyncService:
                 raise
             logger.debug("Could not fetch DB tokens for owner, using local tokenstore: %s", exc)
 
+        self._sync_token_version = token_version
         if tokens_json:
             return GarminCNClient(tokens_json=tokens_json, is_cn=is_cn, token_version=token_version), tz_name, token_version
 
-        if user_id == "owner":
+        if user_id == "owner" and token_version is None:
             return (
                 GarminCNClient(tokenstore=self.settings.garmin_tokenstore, is_cn=is_cn),
                 tz_name,
@@ -211,6 +213,7 @@ class GarminSyncService:
             result = self.worker.push_ingest(batch)
             if result.get("token_version"):
                 garmin.token_version = result["token_version"]
+                self._sync_token_version = garmin.token_version
 
         known_activities = self.worker.get_known_activity_ids(user_id=user_id, limit=1000)
         known_dates = self.worker.get_known_daily_dates(user_id=user_id, limit=max(400, days + 30))
@@ -366,8 +369,29 @@ class GarminSyncService:
         sync_request_id: str | None = None,
     ) -> None:
         backoff = self._backoff_by_user.get(user_id, 60)
+        self._sync_token_version = None
         heartbeat_stop = threading.Event()
         lease_lost = threading.Event()
+
+        def cancel_sync(reason: Exception) -> None:
+            logger.warning("[%s] Aborting superseded sync: %s", user_id, reason)
+            self._next_sync_by_user[user_id] = time.monotonic() + self.settings.command_poll_interval_seconds
+
+        def report_failure(status: str, error: Exception) -> bool:
+            try:
+                _ensure_sync_request_active(lease_lost)
+                if sync_request_id:
+                    self.worker.complete_sync_request(sync_request_id, "failed", {"error": str(error)})
+                self.worker.report_status(
+                    status, str(error), user_id=user_id, token_version=self._sync_token_version
+                )
+            except SyncRequestLeaseLostError as conflict:
+                cancel_sync(conflict)
+                return False
+            except Exception as failure:
+                logger.warning("[%s] Could not report sync failure: %s", user_id, failure)
+            return True
+
         heartbeat_thread: threading.Thread | None = None
         if sync_request_id:
             def keep_sync_request_alive() -> None:
@@ -409,47 +433,25 @@ class GarminSyncService:
             self._backoff_by_user[user_id] = 60
             self._auth_alerted_users.discard(user_id)
         except SyncRequestLeaseLostError as exc:
-            logger.warning("[%s] Aborting sync after lease loss: %s", user_id, exc)
-            self._next_sync_by_user[user_id] = time.monotonic() + self.settings.command_poll_interval_seconds
+            cancel_sync(exc)
         except GarminRateLimitError as exc:
             logger.warning("[%s] Rate limited: %s (backing off %ds)", user_id, exc, backoff)
-            if sync_request_id:
-                try:
-                    self.worker.complete_sync_request(sync_request_id, "failed", {"error": str(exc)})
-                except Exception:  # noqa: BLE001
-                    pass
-            try:
-                self.worker.report_status("rate_limited", str(exc), user_id=user_id)
-            except Exception:  # noqa: BLE001
-                pass
+            if not report_failure("rate_limited", exc):
+                return
             self._next_sync_by_user[user_id] = time.monotonic() + backoff
             self._backoff_by_user[user_id] = min(backoff * 2, self.settings.max_backoff_seconds)
         except GarminAuthRequiredError as exc:
             logger.error("[%s] Garmin auth expired/missing: %s", user_id, exc)
-            if sync_request_id:
-                try:
-                    self.worker.complete_sync_request(sync_request_id, "failed", {"error": str(exc)})
-                except Exception:  # noqa: BLE001
-                    pass
-            try:
-                self.worker.report_status("auth_expired", str(exc), user_id=user_id)
-            except Exception:  # noqa: BLE001
-                pass
+            if not report_failure("auth_expired", exc):
+                return
             if user_id not in self._auth_alerted_users:
                 self._send_alert(f"Garmin Token 过期 ({user_id})", str(exc))
                 self._auth_alerted_users.add(user_id)
             self._next_sync_by_user[user_id] = time.monotonic() + self.settings.max_backoff_seconds
         except Exception as exc:  # noqa: BLE001
             logger.exception("[%s] Unexpected sync error: %s", user_id, exc)
-            if sync_request_id:
-                try:
-                    self.worker.complete_sync_request(sync_request_id, "failed", {"error": str(exc)})
-                except Exception:  # noqa: BLE001
-                    pass
-            try:
-                self.worker.report_status("error", str(exc), user_id=user_id)
-            except Exception:  # noqa: BLE001
-                pass
+            if not report_failure("error", exc):
+                return
             self._next_sync_by_user[user_id] = time.monotonic() + min(backoff, 300)
             self._backoff_by_user[user_id] = min(backoff * 2, self.settings.max_backoff_seconds)
         finally:

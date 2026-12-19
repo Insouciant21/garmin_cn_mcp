@@ -10,6 +10,7 @@ import {
   type ZoneItem,
 } from "./analytics";
 import { randomId } from "./crypto";
+import { currentGarminBinding } from "./users";
 import type {
   ActivityRow,
   BodyMeasurementRow,
@@ -182,11 +183,18 @@ export async function upsertIngestBatch(
   const nowIso = new Date().toISOString();
   const newActivityIds: string[] = [];
   const writes: D1PreparedStatement[] = [];
-  const guard = batch.sync_request_id
-    ? "EXISTS (SELECT 1 FROM sync_requests WHERE id = ? AND user_id = ? AND status = 'running')"
-    : "1";
-  const leaseArgs = batch.sync_request_id ? [batch.sync_request_id, userId] : [];
-  if (batch.sync_request_id) writes.push(expireSyncRequests(db));
+  const binding = `EXISTS (SELECT 1 FROM users WHERE user_id = ? AND ${currentGarminBinding})`;
+  const bindingArgs = [userId, batch.token_version ?? null];
+  let guard = binding;
+  const leaseArgs = [...bindingArgs];
+  if (batch.sync_request_id) {
+    writes.push(expireSyncRequests(db));
+    writes.push(db.prepare(`UPDATE sync_requests SET status = 'failed', completed_at = ?, result_json = ?
+      WHERE id = ? AND user_id = ? AND status = 'running' AND NOT ${binding}`)
+      .bind(nowIso, JSON.stringify({ error: "Garmin binding changed" }), batch.sync_request_id, userId, ...bindingArgs));
+    guard += " AND EXISTS (SELECT 1 FROM sync_requests WHERE id = ? AND user_id = ? AND status = 'running')";
+    leaseArgs.push(batch.sync_request_id, userId);
+  }
 
   for (const act of batch.activities) {
     const existing = await db
@@ -546,9 +554,8 @@ export async function upsertIngestBatch(
   const refreshIndex = writes.length;
   if (refresh) {
     writes.push(db.prepare(`UPDATE users SET garmin_tokens_enc = ?, garmin_token_version = ?
-      WHERE user_id = ? AND garmin_token_version IS ? AND ${guard}
-        AND ((garmin_tokens_enc IS NULL) = (garmin_token_version IS NULL))`)
-      .bind(refresh.encrypted, refresh.version, userId, batch.token_version ?? null, ...leaseArgs));
+      WHERE user_id = ? AND ${guard}`)
+      .bind(refresh.encrypted, refresh.version, userId, ...leaseArgs));
   }
 
   if (batch.sync_request_id && !batch.is_backfill) {
@@ -570,7 +577,7 @@ export async function upsertIngestBatch(
   }
 
   const results = await db.batch(writes);
-  if (batch.sync_request_id && !results[healthIndex]?.meta.changes) return null;
+  if (!results[healthIndex]?.meta.changes) return null;
   const alerts = batch.is_backfill ? [] : await evaluateRecentAlerts(db, userId);
 
   return {
