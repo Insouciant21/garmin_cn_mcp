@@ -144,6 +144,7 @@ export const IngestBatchSchema = z.object({
   is_backfill: z.boolean().default(false),
   sync_request_id: z.string().nullable().optional(),
   refreshed_tokens_json: z.string().nullable().optional(),
+  token_version: z.string().max(128).nullable().optional(),
   activities: z.array(ActivityInputSchema).default([]),
   daily_metrics: z.array(DailyMetricInputSchema).default([]),
   body_measurements: z.array(BodyMeasurementInputSchema).default([]),
@@ -371,7 +372,10 @@ export async function upsertIngestBatch(db: D1Database, batch: IngestBatchInput,
           hill_score = COALESCE(excluded.hill_score, daily_metrics.hill_score),
           lactate_threshold_hr = COALESCE(excluded.lactate_threshold_hr, daily_metrics.lactate_threshold_hr),
           lactate_threshold_speed_mps = COALESCE(excluded.lactate_threshold_speed_mps, daily_metrics.lactate_threshold_speed_mps),
-          raw_json = excluded.raw_json,
+          raw_json = CASE
+            WHEN excluded.raw_json IS NULL OR excluded.raw_json = '{}' THEN daily_metrics.raw_json
+            ELSE excluded.raw_json
+          END,
           updated_at = excluded.updated_at`,
       )
       .bind(
@@ -515,12 +519,12 @@ export async function upsertIngestBatch(db: D1Database, batch: IngestBatchInput,
     .bind(batch.token_status, batch.synced_at, nowIso, userId)
     .run();
 
-  if (batch.sync_request_id) {
+  if (batch.sync_request_id && !batch.is_backfill) {
     await db
       .prepare(
         `UPDATE sync_requests
          SET status = 'completed', completed_at = ?, result_json = ?
-         WHERE id = ? AND user_id = ?`,
+         WHERE id = ? AND user_id = ? AND status = 'running'`,
       )
       .bind(
         nowIso,
@@ -594,6 +598,14 @@ export async function enqueueSyncRequest(
   lookbackDays = 2,
   jobType: "incremental" | "backfill" = "incremental",
 ) {
+  const staleBefore = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+  const maximumRuntimeBefore = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+  await db
+    .prepare(
+      "UPDATE sync_requests SET status = 'failed', completed_at = ?, result_json = ? WHERE user_id = ? AND job_type = ? AND status = 'running' AND (COALESCE(heartbeat_at, started_at) < ? OR started_at < ?)",
+    )
+    .bind(new Date().toISOString(), JSON.stringify({ error: "Sync request lease expired" }), userId, jobType, staleBefore, maximumRuntimeBefore)
+    .run();
   const existing = await db
     .prepare(
       `SELECT id, user_id, job_type, requested_at, lookback_days, status
@@ -636,10 +648,15 @@ export async function enqueueSyncRequest(
 }
 
 export async function claimNextSyncRequest(db: D1Database) {
-  const row = await db
+  const nowIso = new Date().toISOString();
+  return db
     .prepare(
-      "SELECT id, user_id, job_type, requested_at, lookback_days FROM sync_requests WHERE status = 'pending' ORDER BY requested_at ASC LIMIT 1",
+      `UPDATE sync_requests SET status = 'running', started_at = ?, heartbeat_at = ?
+       WHERE id = (SELECT id FROM sync_requests WHERE status = 'pending' ORDER BY requested_at ASC LIMIT 1)
+         AND status = 'pending'
+       RETURNING id, user_id, job_type, requested_at, lookback_days`,
     )
+    .bind(nowIso, nowIso)
     .first<{
       id: string;
       user_id: string;
@@ -647,12 +664,26 @@ export async function claimNextSyncRequest(db: D1Database) {
       requested_at: string;
       lookback_days: number;
     }>();
-  if (!row) return null;
-  await db
-    .prepare("UPDATE sync_requests SET status = 'running' WHERE id = ? AND status = 'pending'")
-    .bind(row.id)
+}
+
+export async function heartbeatSyncRequest(db: D1Database, id: string): Promise<boolean> {
+  const result = await db
+    .prepare("UPDATE sync_requests SET heartbeat_at = ? WHERE id = ? AND status = 'running'")
+    .bind(new Date().toISOString(), id)
     .run();
-  return row;
+  return result.meta.changes > 0;
+}
+
+export async function isSyncRequestActive(
+  db: D1Database,
+  id: string,
+  userId: string,
+): Promise<boolean> {
+  const active = await db
+    .prepare("SELECT 1 AS active FROM sync_requests WHERE id = ? AND user_id = ? AND status = 'running'")
+    .bind(id, userId)
+    .first<{ active: number }>();
+  return active !== null;
 }
 
 export async function completeSyncRequest(
@@ -663,7 +694,7 @@ export async function completeSyncRequest(
 ) {
   const nowIso = new Date().toISOString();
   await db
-    .prepare("UPDATE sync_requests SET status = ?, completed_at = ?, result_json = ? WHERE id = ?")
+    .prepare("UPDATE sync_requests SET status = ?, completed_at = ?, result_json = ? WHERE id = ? AND status = 'running'")
     .bind(status, nowIso, JSON.stringify(result ?? {}), id)
     .run();
 }

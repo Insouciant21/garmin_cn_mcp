@@ -189,6 +189,10 @@ def test_auth_server_signature_and_mfa_store() -> None:
     sig = f"v1={sign_ingest_request(secret, ts, 'POST', '/auth/start', body)}"
     assert verify_signed_request(secret, "POST", "/auth/start", body, ts, sig) is True
     assert verify_signed_request("wrong", "POST", "/auth/start", body, ts, sig) is False
+    relay_body = b'{"url":"https://callback.example/hook","headers":{},"body":"{}"}'
+    relay_sig = f"v1={sign_ingest_request(secret, ts, 'POST', '/auth/webhook', relay_body)}"
+    assert verify_signed_request(secret, "POST", "/auth/webhook", relay_body, ts, relay_sig) is True
+    assert verify_signed_request(secret, "POST", "/auth/start", relay_body, ts, relay_sig) is False
 
     store = MfaSessionStore()
     sid = store.put({"state": "abc"}, True)
@@ -196,3 +200,138 @@ def test_auth_server_signature_and_mfa_store() -> None:
     assert popped == ({"state": "abc"}, True)
     # Single-use pop
     assert store.pop(sid) is None
+
+
+def test_webhook_relay_rejects_dns_results_that_are_not_public(monkeypatch) -> None:
+    import socket
+
+    import pytest
+    from garmin_syncer.auth_server import safe_webhook_post
+
+    resolved_local = [
+        (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("8.8.8.8", 443)),
+        (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", 443))
+    ]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: resolved_local)
+    with pytest.raises(ValueError, match="non-public"):
+        safe_webhook_post(
+            "https://callback.example/webhook",
+            {"Content-Type": "application/json"},
+            "{}",
+        )
+
+
+def test_webhook_relay_requires_https_outside_local_test_mode() -> None:
+    import pytest
+    from garmin_syncer.auth_server import safe_webhook_post
+
+    with pytest.raises(ValueError, match="HTTPS"):
+        safe_webhook_post(
+            "http://callback.example/webhook",
+            {"Content-Type": "application/json"},
+            "{}",
+        )
+
+
+def test_webhook_relay_pins_public_ip_uses_tls_hostname_and_does_not_follow_redirects(monkeypatch) -> None:
+    import io
+    import socket
+    import ssl
+
+    import garmin_syncer.auth_server as auth_server
+
+    resolved = []
+    connections = []
+    responses = [
+        b"HTTP/1.1 200 OK\r\nContent-Length: 21\r\nConnection: close\r\n\r\n{\"challenge\":\"ok\"}",
+        b"HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1/private\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    ]
+
+    class FakeSocket:
+        def __init__(self, response: bytes) -> None:
+            self.response = response
+            self.sent = bytearray()
+
+        def sendall(self, data: bytes) -> None:
+            self.sent.extend(data)
+
+        def makefile(self, mode: str):
+            return io.BytesIO(self.response)
+
+        def close(self) -> None:
+            pass
+
+    def resolve(host: str, port: int, **kwargs):
+        resolved.append((host, port))
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("8.8.8.8", port))]
+
+    def connect_pinned(connection, addresses, tls_context) -> None:
+        assert addresses[0][4] == ("8.8.8.8", 443)
+        assert tls_context.check_hostname is True
+        assert tls_context.verify_mode == ssl.CERT_REQUIRED
+        fake_socket = FakeSocket(responses[len(connections)])
+        connections.append((connection, fake_socket, tls_context))
+        connection.sock = fake_socket
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    monkeypatch.setattr(auth_server, "_connect_to_resolved_address", connect_pinned)
+
+    success = auth_server.safe_webhook_post(
+        "https://bücher.example/hook?mode=verify",
+        {"Content-Type": "application/json"},
+        "{\"challenge\":\"ok\"}",
+    )
+    redirect = auth_server.safe_webhook_post(
+        "https://bücher.example/hook?mode=verify",
+        {"Content-Type": "application/json"},
+        "{}",
+    )
+
+    assert success == {"status": 200, "ok": True, "body": "{\"challenge\":\"ok\"}"}
+    assert redirect["status"] == 302
+    assert redirect["ok"] is False
+    assert resolved == [("xn--bcher-kva.example", 443), ("xn--bcher-kva.example", 443)]
+    assert len(connections) == 2
+    for connection, fake_socket, _tls_context in connections:
+        request_bytes = fake_socket.sent.decode("iso-8859-1")
+        assert connection.host == "xn--bcher-kva.example"
+        assert "Host: xn--bcher-kva.example\r\n" in request_bytes
+        assert request_bytes.count("POST /hook?mode=verify HTTP/1.1") == 1
+
+
+def test_webhook_relay_connects_to_resolved_sockaddr_and_uses_tls_hostname(monkeypatch) -> None:
+    import socket
+    from types import SimpleNamespace
+
+    import garmin_syncer.auth_server as auth_server
+
+    connected = []
+    server_names = []
+
+    class FakeSocket:
+        def settimeout(self, timeout: float) -> None:
+            pass
+
+        def connect(self, sockaddr) -> None:
+            connected.append(sockaddr)
+
+        def close(self) -> None:
+            pass
+
+    class FakeTlsContext:
+        def wrap_socket(self, sock, *, server_hostname: str):
+            server_names.append(server_hostname)
+            return sock
+
+    fake_socket = FakeSocket()
+    monkeypatch.setattr(socket, "socket", lambda family, socktype, proto: fake_socket)
+    connection = SimpleNamespace(timeout=10, host="xn--bcher-kva.example", sock=None)
+    addresses = [
+        (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("8.8.8.8", 443))
+    ]
+
+    auth_server._connect_to_resolved_address(connection, addresses, FakeTlsContext())
+
+    assert connected == [("8.8.8.8", 443)]
+    assert server_names == ["xn--bcher-kva.example"]
+    assert connection.sock is fake_socket

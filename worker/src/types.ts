@@ -36,6 +36,7 @@ export interface UserRow {
   garmin_is_cn: number;
   garmin_email: string | null;
   garmin_tokens_enc: string | null;
+  garmin_token_version: string | null;
   garmin_token_status: string;
   garmin_last_error: string | null;
   garmin_last_sync_at: string | null;

@@ -16,7 +16,7 @@ class SyncerSettings(BaseSettings):
 
     garmin_is_cn: bool = Field(default=True, alias="GARMIN_IS_CN")
     garmin_tokenstore: Path = Field(
-        default=Path("/data/garmin_tokens"),
+        default=Path("/data/tokens"),
         alias="GARMIN_TOKENSTORE",
     )
     worker_base_url: str = Field(

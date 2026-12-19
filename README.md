@@ -35,7 +35,9 @@ garmin_cn_mcp/
 └── worker/                  # Cloudflare Workers MCP + OAuth 2.1 + MCP Events + D1 + Garmin Web UI
     ├── migrations/
     │   ├── 0001_init.sql
-    │   └── 0002_multitenant.sql
+    │   ├── 0002_multitenant.sql
+    │   ├── 0003_sync_request_lease.sql
+    │   └── 0004_login_limits_and_token_versions.sql
     ├── src/
     ├── tests/
     ├── wrangler.jsonc
@@ -101,7 +103,7 @@ rsync -av --exclude '.venv' --exclude '__pycache__' --exclude '.env' --exclude '
   ./syncer/ <user>@<your-syncer-host>:/opt/garmin-cn-syncer/
 ```
 
-配置 `/opt/garmin-cn-syncer/.env`（参考 `syncer/.env.example`，填写与 Worker 一致的 `INGEST_SECRET` 和 `WORKER_BASE_URL=https://garmin.example.com`），启动容器并通过反向代理（如 Caddy / Nginx）将本机 `127.0.0.1:18790` 暴露为 `https://garmin-auth.example.com`：
+配置 `/opt/garmin-cn-syncer/.env`（参考 `syncer/.env.example`，填写与 Worker 一致的 `INGEST_SECRET` 和 `WORKER_BASE_URL=https://garmin.example.com`），启动容器并通过反向代理（如 Caddy / Nginx）将本机 `127.0.0.1:18790` 暴露为 `https://garmin-auth.example.com`。该 HMAC 认证服务同时负责 MFA 和 webhook 安全中继。中继会解析并校验所有 DNS 地址，固定连接到已校验的 IP，保留 HTTPS 主机名校验，并且不跟随重定向。
 
 ```bash
 ssh <user>@<your-syncer-host> "cd /opt/garmin-cn-syncer && docker compose up -d --build"

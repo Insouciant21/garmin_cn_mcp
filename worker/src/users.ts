@@ -285,27 +285,46 @@ export async function saveUserGarminTokens(
   env: Env,
   userId: string,
   input: { isCn: boolean; garminEmail?: string | null; rawTokensJson: string },
-): Promise<void> {
+  expectedTokenVersion?: string | null,
+): Promise<boolean> {
   const enc = await encryptSecret(getTokenEncryptionKey(env), input.rawTokensJson);
   const nowIso = new Date().toISOString();
-  await env.DB.prepare(
-    `UPDATE users
+  const tokenVersion = randomId("tok");
+  const statement = expectedTokenVersion === undefined
+    ? env.DB.prepare(
+        `UPDATE users
      SET garmin_is_cn = ?,
          garmin_email = COALESCE(?, garmin_email),
          garmin_tokens_enc = ?,
+         garmin_token_version = ?,
          garmin_token_status = 'ok',
          garmin_last_error = NULL,
          updated_at = ?
      WHERE user_id = ?`,
-  )
-    .bind(input.isCn ? 1 : 0, input.garminEmail ?? null, enc, nowIso, userId)
-    .run();
+      ).bind(input.isCn ? 1 : 0, input.garminEmail ?? null, enc, tokenVersion, nowIso, userId)
+    : expectedTokenVersion === null
+      ? env.DB.prepare(
+          `UPDATE users
+           SET garmin_is_cn = ?, garmin_email = COALESCE(?, garmin_email),
+               garmin_tokens_enc = ?, garmin_token_version = ?, garmin_token_status = 'ok',
+               garmin_last_error = NULL, updated_at = ?
+           WHERE user_id = ? AND garmin_token_version IS NULL AND garmin_tokens_enc IS NULL`,
+        ).bind(input.isCn ? 1 : 0, input.garminEmail ?? null, enc, tokenVersion, nowIso, userId)
+      : env.DB.prepare(
+          `UPDATE users
+           SET garmin_is_cn = ?, garmin_email = COALESCE(?, garmin_email),
+               garmin_tokens_enc = ?, garmin_token_version = ?, garmin_token_status = 'ok',
+               garmin_last_error = NULL, updated_at = ?
+           WHERE user_id = ? AND garmin_token_version = ?`,
+        ).bind(input.isCn ? 1 : 0, input.garminEmail ?? null, enc, tokenVersion, nowIso, userId, expectedTokenVersion);
+  const result = await statement.run();
+  return (result.meta.changes ?? 0) > 0;
 }
 
 export async function getUserDecryptedGarminTokens(
   env: Env,
   userId: string,
-): Promise<{ is_cn: boolean; tokens_json: string | null; timezone: string } | null> {
+): Promise<{ is_cn: boolean; tokens_json: string | null; token_version: string | null; timezone: string } | null> {
   const user = await getUserById(env.DB, userId);
   if (!user || user.status !== "active") return null;
   const tokensJson = user.garmin_tokens_enc
@@ -314,6 +333,7 @@ export async function getUserDecryptedGarminTokens(
   return {
     is_cn: user.garmin_is_cn === 1,
     tokens_json: tokensJson,
+    token_version: user.garmin_token_version,
     timezone: user.timezone || "Asia/Shanghai",
   };
 }

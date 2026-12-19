@@ -4,6 +4,8 @@ import { emitMcpEvent, redeliverEventById } from "../events/mcp-events";
 import {
   claimNextSyncRequest,
   completeSyncRequest,
+  heartbeatSyncRequest,
+  isSyncRequestActive,
   formatActivitySummary,
   getKnownActivityIds,
   getKnownDailyDates,
@@ -130,12 +132,15 @@ export async function handleInternalRoute(
 
     const userRow = await getUserById(env.DB, parsed.data.user_id);
     const tz = userRow?.timezone || env.TIMEZONE || "Asia/Shanghai";
+    if (parsed.data.sync_request_id && !(await isSyncRequestActive(env.DB, parsed.data.sync_request_id, parsed.data.user_id))) {
+      return Response.json({ error: "Sync request lease is no longer active" }, { status: 409 });
+    }
 
-    if (parsed.data.refreshed_tokens_json && userRow) {
+    if (parsed.data.refreshed_tokens_json && parsed.data.token_version !== undefined && userRow) {
       await saveUserGarminTokens(env, parsed.data.user_id, {
         isCn: userRow.garmin_is_cn === 1,
         rawTokensJson: parsed.data.refreshed_tokens_json,
-      });
+      }, parsed.data.token_version);
     }
 
     const result = await upsertIngestBatch(env.DB, parsed.data, tz);
@@ -223,6 +228,21 @@ export async function handleInternalRoute(
     }
     await completeSyncRequest(env.DB, parsed.data.id, parsed.data.status, parsed.data.result);
     return Response.json({ ok: true });
+  }
+
+  if (url.pathname === "/internal/sync-requests/heartbeat" && request.method === "POST") {
+    let jsonBody: unknown;
+    try {
+      jsonBody = JSON.parse(rawBody);
+    } catch {
+      return Response.json({ error: "Invalid JSON body" }, { status: 400 });
+    }
+    const parsed = z.object({ id: z.string().min(1) }).safeParse(jsonBody);
+    if (!parsed.success) {
+      return Response.json({ error: "Invalid heartbeat payload" }, { status: 400 });
+    }
+    const extended = await heartbeatSyncRequest(env.DB, parsed.data.id);
+    return Response.json({ ok: extended, active: extended });
   }
 
   if (url.pathname === "/internal/syncer-status" && request.method === "POST") {

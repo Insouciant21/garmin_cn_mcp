@@ -2,7 +2,9 @@ import {
   AuthorizationError,
   type ConsentDescription,
 } from "@cloudflare/workers-oauth-provider";
+import { isSameOriginPost } from "../web/security";
 import { authenticateUser, getSessionUser } from "../users";
+import { clearLoginFailures, registerLoginAttempt } from "./login-rate-limit";
 import type { AuthProps, Env, UserRow } from "../types";
 import { esc, ICONS, renderAuthShell } from "../web/theme";
 
@@ -100,6 +102,9 @@ export async function handleAuthorizeRequest(request: Request, env: Env): Promis
   if (!env.OWNER_PASSWORD) {
     return new Response("Server misconfigured: OWNER_PASSWORD secret is not set.", { status: 500 });
   }
+  if (request.method === "POST" && !isSameOriginPost(request)) {
+    return new Response("Cross-origin form submission rejected", { status: 403 });
+  }
 
   if (request.method === "GET") {
     try {
@@ -154,6 +159,15 @@ export async function handleAuthorizeRequest(request: Request, env: Env): Promis
       authedUser = await getSessionUser(env.DB, request);
     }
     if (!authedUser) {
+      if (await registerLoginAttempt(env, request, username)) {
+        return renderAuthShell({
+          title: "登录暂时受限",
+          heading: "尝试次数过多",
+          subtitle: "请 15 分钟后重试。",
+          status: 429,
+          bodyHtml: "<p>登录失败次数过多，请稍后重试。</p>",
+        });
+      }
       authedUser = await authenticateUser(env, username, password);
     }
 
@@ -183,6 +197,7 @@ export async function handleAuthorizeRequest(request: Request, env: Env): Promis
         `,
       });
     }
+    if (username) await clearLoginFailures(env, request, username);
 
     try {
       const approved = await env.OAUTH_PROVIDER.approveConsent(request, handle, {

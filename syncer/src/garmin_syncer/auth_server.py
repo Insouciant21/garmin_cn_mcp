@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import hmac
+import ipaddress
 import json
 import logging
 import secrets
+import socket
+import ssl
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from urllib.parse import urlsplit
 
 from garminconnect import (
     Garmin,
@@ -23,6 +28,122 @@ from .worker_client import sign_ingest_request
 logger = logging.getLogger(__name__)
 
 MFA_SESSION_TTL_SECONDS = 300
+MAX_WEBHOOK_BYTES = 262_144
+MAX_WEBHOOK_RESPONSE_BYTES = 501
+WEBHOOK_TIMEOUT_SECONDS = 10
+
+
+def _is_public_address(address: str) -> bool:
+    parsed = ipaddress.ip_address(address.split("%", 1)[0])
+    if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped:
+        parsed = parsed.ipv4_mapped
+    return parsed.is_global
+
+
+def _ascii_hostname(hostname: str) -> str:
+    if ":" in hostname:
+        return hostname
+    try:
+        ipaddress.ip_address(hostname)
+        return hostname
+    except ValueError:
+        try:
+            return hostname.encode("idna").decode("ascii")
+        except UnicodeError as exc:
+            raise ValueError("Invalid webhook hostname") from exc
+
+
+def safe_webhook_post(
+    raw_url: str,
+    headers: dict[str, str],
+    body: str,
+    *,
+    allow_local: bool = False,
+) -> dict[str, Any]:
+    parsed = urlsplit(raw_url)
+    if parsed.scheme != ("http" if allow_local else "https") and not (allow_local and parsed.scheme == "https"):
+        raise ValueError("Webhook relay requires HTTPS")
+    if not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError("Invalid webhook URL")
+    hostname = _ascii_hostname(parsed.hostname)
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError as exc:
+        raise ValueError("Invalid webhook port") from exc
+    if port < 1 or port > 65535:
+        raise ValueError("Invalid webhook port")
+    body_bytes = body.encode("utf-8")
+    if len(body_bytes) > MAX_WEBHOOK_BYTES:
+        raise ValueError("Webhook body exceeds 256 KiB")
+    if len(raw_url) > 4096 or len(headers) > 32:
+        raise ValueError("Webhook request metadata is too large")
+    for name, value in headers.items():
+        if not isinstance(name, str) or not isinstance(value, str) or any(ch in name + value for ch in "\r\n"):
+            raise ValueError("Invalid webhook header")
+        if name.lower() in {"host", "content-length", "connection"}:
+            raise ValueError("Webhook relay controls transport headers")
+
+    try:
+        addresses = socket.getaddrinfo(
+            hostname, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP
+        )
+    except OSError as exc:
+        raise OSError("Webhook hostname resolution failed") from exc
+    if not addresses:
+        raise OSError("Webhook hostname has no addresses")
+    if not allow_local and any(not _is_public_address(item[4][0]) for item in addresses):
+        raise ValueError("Webhook hostname resolves to a non-public address")
+
+    class PinnedHTTPConnection(http.client.HTTPConnection):
+        def connect(self) -> None:
+            _connect_to_resolved_address(self, addresses, None)
+
+    class PinnedHTTPSConnection(http.client.HTTPSConnection):
+        def connect(self) -> None:
+            _connect_to_resolved_address(self, addresses, self._context)
+
+    connection_type = PinnedHTTPSConnection if parsed.scheme == "https" else PinnedHTTPConnection
+    connection = connection_type(hostname, port, timeout=WEBHOOK_TIMEOUT_SECONDS)
+    target = parsed.path or "/"
+    if parsed.query:
+        target += f"?{parsed.query}"
+    request_headers = dict(headers)
+    request_headers["Content-Length"] = str(len(body_bytes))
+    request_headers["Connection"] = "close"
+    try:
+        connection.request("POST", target, body=body_bytes, headers=request_headers)
+        response = connection.getresponse()
+        response_body = response.read(MAX_WEBHOOK_RESPONSE_BYTES).decode("utf-8", errors="replace")
+        return {
+            "status": response.status,
+            "ok": 200 <= response.status < 300,
+            "body": response_body,
+        }
+    finally:
+        connection.close()
+
+
+def _connect_to_resolved_address(
+    connection: http.client.HTTPConnection,
+    addresses: list[tuple[Any, ...]],
+    tls_context: ssl.SSLContext | None,
+) -> None:
+    last_error: OSError | None = None
+    for family, socktype, proto, _canonname, sockaddr in addresses:
+        sock = socket.socket(family, socktype, proto)
+        sock.settimeout(connection.timeout)
+        try:
+            sock.connect(sockaddr)
+            if tls_context is not None:
+                sock = tls_context.wrap_socket(sock, server_hostname=connection.host)
+            connection.sock = sock
+            return
+        except OSError as exc:
+            last_error = exc
+            sock.close()
+    if last_error:
+        raise last_error
+    raise OSError("Webhook hostname has no connectable addresses")
 
 
 class MfaSessionStore:
@@ -101,7 +222,8 @@ def create_auth_server(
 
         def do_POST(self) -> None:  # noqa: N802
             length = int(self.headers.get("Content-Length") or "0")
-            if length > 65536:
+            max_length = 2 * 1024 * 1024 if self.path == "/auth/webhook" else 65536
+            if length > max_length:
                 self._send_json(413, {"error": "Payload too large"})
                 return
             raw_body = self.rfile.read(length) if length > 0 else b""
@@ -127,8 +249,24 @@ def create_auth_server(
                 self._handle_auth_start(data)
             elif self.path == "/auth/mfa":
                 self._handle_auth_mfa(data)
+            elif self.path == "/auth/webhook":
+                self._handle_webhook(data)
             else:
                 self._send_json(404, {"error": "Not Found"})
+
+        def _handle_webhook(self, data: dict[str, Any]) -> None:
+            url = data.get("url")
+            headers = data.get("headers")
+            body = data.get("body")
+            allow_local = data.get("allow_local") is True
+            if not isinstance(url, str) or not isinstance(headers, dict) or not isinstance(body, str):
+                self._send_json(400, {"error": "Invalid webhook relay request"})
+                return
+            try:
+                result = safe_webhook_post(url, headers, body, allow_local=allow_local)
+                self._send_json(200, result)
+            except (ValueError, OSError, ssl.SSLError, http.client.HTTPException) as exc:
+                self._send_json(502, {"error": str(exc)[:300]})
 
         def _handle_auth_start(self, data: dict[str, Any]) -> None:
             email = str(data.get("email") or "").strip()

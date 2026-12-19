@@ -394,8 +394,12 @@ async function executeTool(
       const category = String(args.category ?? "");
       const title = String(args.title ?? "").trim();
       const content = String(args.content ?? "").trim();
-      if (!category || !title || !content) {
-        return toolResult({ error: "category, title, and content are required" }, true);
+      const allowedCategories = [
+        "goal", "injury", "plan", "workout_review",
+        "preference", "observation", "weekly_review",
+      ];
+      if (!allowedCategories.includes(category) || !title || !content) {
+        return toolResult({ error: "category must be a supported value, and title and content are required" }, true);
       }
       return toolResult(
         await saveCoachNote(env.DB, userId, {

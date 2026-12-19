@@ -1,4 +1,6 @@
 import { buildSignedIngestHeaders } from "../crypto";
+import { clearLoginFailures, registerLoginAttempt } from "../auth/login-rate-limit";
+import { isSameOriginPost } from "./security";
 import { enqueueSyncRequest, getPortalSnapshot, getSyncStatus } from "../repository";
 import {
   acceptInviteAndCreateUser,
@@ -106,6 +108,15 @@ export async function handleWebRoute(request: Request, env: Env): Promise<Respon
   const url = new URL(request.url);
   const isHttps = url.protocol === "https:";
   const pathname = url.pathname;
+  const isFormPostRoute =
+    pathname === "/login" ||
+    pathname === "/logout" ||
+    pathname.startsWith("/admin") ||
+    pathname.startsWith("/portal") ||
+    /^\/invite\//.test(pathname);
+  if (request.method === "POST" && isFormPostRoute && !isSameOriginPost(request)) {
+    return new Response("Cross-origin form submission rejected", { status: 403 });
+  }
 
   // 0. Favicon
   if (
@@ -192,10 +203,14 @@ export async function handleWebRoute(request: Request, env: Env): Promise<Respon
       const form = await request.formData();
       const username = String(form.get("username") ?? "");
       const password = String(form.get("password") ?? "");
+      if (await registerLoginAttempt(env, request, username)) {
+        return redirect(`/login?err=${encodeURIComponent("登录失败次数过多，请 15 分钟后重试")}`);
+      }
       const user = await authenticateUser(env, username, password);
       if (!user) {
         return redirect(`/login?err=${encodeURIComponent("账号或密码不正确，请重试")}`);
       }
+      await clearLoginFailures(env, request, username);
       const { cookieHeader } = await createWebSession(env.DB, user.user_id, isHttps);
       return redirect(user.role === "owner" ? "/admin" : "/portal", cookieHeader);
     }
@@ -514,6 +529,11 @@ export async function handleWebRoute(request: Request, env: Env): Promise<Respon
       try {
         const res = await callSyncAuth(env, "/auth/start", { email, password, is_cn: isCn });
         if (res.status === "needs_mfa" && typeof res.mfa_session_id === "string") {
+          await env.OAUTH_KV.put(
+            `portal-mfa:${res.mfa_session_id}`,
+            JSON.stringify({ userId: user.user_id, email, isCn }),
+            { expirationTtl: 300 },
+          );
           return renderAuthShell({
             title: "Garmin 双重验证",
             heading: "输入 Garmin 验证码 (MFA)",
@@ -525,8 +545,6 @@ export async function handleWebRoute(request: Request, env: Env): Promise<Respon
               </div>
               <form method="POST" action="/portal/garmin/mfa">
                 <input type="hidden" name="mfa_session_id" value="${esc(res.mfa_session_id)}" />
-                <input type="hidden" name="garmin_email" value="${esc(email)}" />
-                <input type="hidden" name="region" value="${isCn ? "cn" : "global"}" />
                 <div class="gc-field">
                   <label class="gc-label" for="mfa_code">6 位一次性验证码</label>
                   <input class="gc-input" id="mfa_code" name="mfa_code" type="text" inputmode="numeric" autocomplete="one-time-code" autofocus required placeholder="例如 123456" style="font-size:1.25rem;letter-spacing:.25em;text-align:center;font-family:var(--gc-mono)" />
@@ -557,8 +575,16 @@ export async function handleWebRoute(request: Request, env: Env): Promise<Respon
       const form = await request.formData();
       const mfaSessionId = String(form.get("mfa_session_id") ?? "");
       const mfaCode = String(form.get("mfa_code") ?? "").trim();
-      const email = String(form.get("garmin_email") ?? "").trim();
-      const isCn = String(form.get("region") ?? "cn") !== "global";
+      const mfaContext = mfaSessionId
+        ? await env.OAUTH_KV.get<{ userId: string; email: string; isCn: boolean }>(
+            `portal-mfa:${mfaSessionId}`,
+            "json",
+          )
+        : null;
+      if (!mfaContext || mfaContext.userId !== user.user_id) {
+        return redirect(`/portal?err=${encodeURIComponent("Garmin MFA 会话已过期或无效，请重新绑定")}`);
+      }
+      const { email, isCn } = mfaContext;
 
       try {
         const res = await callSyncAuth(env, "/auth/mfa", {
@@ -566,6 +592,7 @@ export async function handleWebRoute(request: Request, env: Env): Promise<Respon
           mfa_code: mfaCode,
         });
         if (res.status === "ok" && typeof res.tokens_json === "string") {
+          await env.OAUTH_KV.delete(`portal-mfa:${mfaSessionId}`);
           await saveUserGarminTokens(env, user.user_id, {
             isCn,
             garminEmail: email || null,

@@ -95,6 +95,17 @@ class WorkerClient:
         )
         resp.raise_for_status()
 
+    def heartbeat_sync_request(self, job_id: str) -> bool:
+        path = "/internal/sync-requests/heartbeat"
+        body = json.dumps({"id": job_id}).encode("utf-8")
+        resp = self._http.post(
+            f"{self.base_url}{path}",
+            content=body,
+            headers=self._headers("POST", path, body),
+        )
+        resp.raise_for_status()
+        return bool(resp.json().get("active"))
+
     def report_status(
         self,
         token_status: str,
