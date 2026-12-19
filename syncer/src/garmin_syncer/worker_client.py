@@ -14,6 +14,10 @@ import httpx
 from .models import IngestBatch
 
 
+class SyncRequestLeaseLostError(RuntimeError):
+    pass
+
+
 def sign_ingest_request(secret: str, timestamp: str, method: str, path: str, body: bytes) -> str:
     """Compute hex HMAC-SHA256 over `<ts>.<METHOD>.<path>.<sha256(body)>`."""
     body_hash = hashlib.sha256(body).hexdigest()
@@ -47,6 +51,8 @@ class WorkerClient:
             content=body,
             headers=self._headers("POST", path, body),
         )
+        if resp.status_code == 409 and batch.sync_request_id:
+            raise SyncRequestLeaseLostError(batch.sync_request_id)
         resp.raise_for_status()
         return resp.json()
 
@@ -93,6 +99,8 @@ class WorkerClient:
             content=body,
             headers=self._headers("POST", path, body),
         )
+        if resp.status_code == 409:
+            raise SyncRequestLeaseLostError(job_id)
         resp.raise_for_status()
 
     def heartbeat_sync_request(self, job_id: str) -> bool:

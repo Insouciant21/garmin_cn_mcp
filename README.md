@@ -17,6 +17,7 @@
 - **`syncer/`（独立 Linux 服务器，Python 3.12+）**：多用户 Garmin 同步守护进程与 Web MFA 认证服务
   - 基于 `python-garminconnect>=0.3` + `curl_cffi` TLS 指纹伪装，支持 `garmin.cn` 与 `garmin.com`
   - 轮询多用户加密 Token（D1 中以 AES-256-GCM 静态加密保存，绝不存储明文密码），错峰增量同步并执行按需 365 天分片历史回填
+  - 排队任务每 5 分钟续租；连续 24 小时无心跳或运行满 7 天即失效。Worker 在续租、写入、完成和重新排队时检查租约，定时任务也会清理过期状态。Syncer 收到租约冲突后停止提交。
   - 内置 HMAC-SHA256 签名的 Web 登录/MFA 认证接口（经反向代理如 Caddy 暴露给 Worker 调用，如 `https://garmin-auth.example.com`）
   - 建议部署在可直连 Garmin 且不被 OpenAI Webhook 地区策略拦截的节点（如美区 VPS），以确保 Worker 触发 MCP Events 推送畅通
 
@@ -37,7 +38,8 @@ garmin_cn_mcp/
     │   ├── 0001_init.sql
     │   ├── 0002_multitenant.sql
     │   ├── 0003_sync_request_lease.sql
-    │   └── 0004_login_limits_and_token_versions.sql
+    │   ├── 0004_login_limits_and_token_versions.sql
+    │   └── 0005_sync_request_heartbeat.sql
     ├── src/
     ├── tests/
     ├── wrangler.jsonc

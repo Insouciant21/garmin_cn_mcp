@@ -23,13 +23,9 @@ from .models import (
     GearRecord,
     IngestBatch,
 )
-from .worker_client import WorkerClient
+from .worker_client import SyncRequestLeaseLostError, WorkerClient
 
 logger = logging.getLogger(__name__)
-
-
-class SyncRequestLeaseLostError(RuntimeError):
-    pass
 
 
 def _ensure_sync_request_active(lease_lost: threading.Event | None) -> None:
@@ -134,6 +130,7 @@ class GarminSyncService:
 
         activities: list[ActivityRecord] = []
         for s in summaries:
+            _ensure_sync_request_active(lease_lost)
             aid = str(s.get("activityId") or "")
             if not aid:
                 continue
@@ -144,6 +141,7 @@ class GarminSyncService:
 
         daily_metrics: list[DailyMetricRecord] = []
         for offset in range(max(1, days)):
+            _ensure_sync_request_active(lease_lost)
             target = today - timedelta(days=offset)
             daily_metrics.append(
                 garmin.fetch_daily_metrics(
@@ -208,6 +206,12 @@ class GarminSyncService:
         today = self._local_today(tz_name)
         start_d = today - timedelta(days=days)
 
+        def push_chunk(batch: IngestBatch) -> None:
+            _ensure_sync_request_active(lease_lost)
+            result = self.worker.push_ingest(batch)
+            if result.get("token_version"):
+                garmin.token_version = result["token_version"]
+
         known_activities = self.worker.get_known_activity_ids(user_id=user_id, limit=1000)
         known_dates = self.worker.get_known_daily_dates(user_id=user_id, limit=max(400, days + 30))
         logger.info(
@@ -249,7 +253,7 @@ class GarminSyncService:
             act_chunk.append(garmin.fetch_activity_full(s))
             if len(act_chunk) >= 15 or idx == len(pending_summaries):
                 _ensure_sync_request_active(lease_lost)
-                self.worker.push_ingest(
+                push_chunk(
                     IngestBatch(
                         user_id=user_id,
                         syncer_version=__version__,
@@ -270,7 +274,7 @@ class GarminSyncService:
         gear = garmin.fetch_gear()
         _ensure_sync_request_active(lease_lost)
         if body_measurements or gear:
-            self.worker.push_ingest(
+            push_chunk(
                 IngestBatch(
                     user_id=user_id,
                     syncer_version=__version__,
@@ -300,6 +304,7 @@ class GarminSyncService:
             is_fast = offset >= 7
             include_adv = offset == 0 or (offset % 7 == 0)
             while not self._stop_requested:
+                _ensure_sync_request_active(lease_lost)
                 try:
                     rec = garmin.fetch_daily_metrics(
                         target,
@@ -310,14 +315,17 @@ class GarminSyncService:
                     break
                 except GarminRateLimitError as exc:
                     logger.warning("[%s] 429 on %s (%s); sleeping 60s...", user_id, target, exc)
-                    time.sleep(60)
+                    if lease_lost is None:
+                        time.sleep(60)
+                    elif lease_lost.wait(60):
+                        raise SyncRequestLeaseLostError(sync_request_id) from exc
             else:
-                break
+                raise InterruptedError("Backfill stopped before completion")
             daily_chunk.append(rec)
 
             if len(daily_chunk) >= 14 or idx == len(pending_offsets):
                 _ensure_sync_request_active(lease_lost)
-                self.worker.push_ingest(
+                push_chunk(
                     IngestBatch(
                         user_id=user_id,
                         syncer_version=__version__,

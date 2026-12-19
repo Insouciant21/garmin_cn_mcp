@@ -1,11 +1,10 @@
 import { z } from "zod";
-import { verifyIngestSignature } from "../crypto";
+import { encryptSecret, randomId, verifyIngestSignature } from "../crypto";
 import { emitMcpEvent, redeliverEventById } from "../events/mcp-events";
 import {
   claimNextSyncRequest,
   completeSyncRequest,
   heartbeatSyncRequest,
-  isSyncRequestActive,
   formatActivitySummary,
   getKnownActivityIds,
   getKnownDailyDates,
@@ -16,7 +15,7 @@ import {
   getUserById,
   getUserDecryptedGarminTokens,
   listActiveSyncUsers,
-  saveUserGarminTokens,
+  getTokenEncryptionKey,
   updateUserSyncHealth,
 } from "../users";
 import type { ActivityRow, DailyMetricRow, Env } from "../types";
@@ -132,18 +131,16 @@ export async function handleInternalRoute(
 
     const userRow = await getUserById(env.DB, parsed.data.user_id);
     const tz = userRow?.timezone || env.TIMEZONE || "Asia/Shanghai";
-    if (parsed.data.sync_request_id && !(await isSyncRequestActive(env.DB, parsed.data.sync_request_id, parsed.data.user_id))) {
+    const refresh = parsed.data.refreshed_tokens_json && parsed.data.token_version !== undefined && userRow
+      ? {
+          encrypted: await encryptSecret(getTokenEncryptionKey(env), parsed.data.refreshed_tokens_json),
+          version: randomId("tok"),
+        }
+      : undefined;
+    const result = await upsertIngestBatch(env.DB, parsed.data, tz, refresh);
+    if (!result) {
       return Response.json({ error: "Sync request lease is no longer active" }, { status: 409 });
     }
-
-    if (parsed.data.refreshed_tokens_json && parsed.data.token_version !== undefined && userRow) {
-      await saveUserGarminTokens(env, parsed.data.user_id, {
-        isCn: userRow.garmin_is_cn === 1,
-        rawTokensJson: parsed.data.refreshed_tokens_json,
-      }, parsed.data.token_version);
-    }
-
-    const result = await upsertIngestBatch(env.DB, parsed.data, tz);
 
     if (
       result.newActivityIds.length > 0 ||
@@ -165,6 +162,7 @@ export async function handleInternalRoute(
       ok: true,
       user_id: result.userId,
       upserted: result.upserted,
+      token_version: result.tokenVersion,
       events_queued: {
         workouts: result.newActivityIds.length,
         readiness: result.newlyReadyDailyDates.length,
@@ -226,7 +224,8 @@ export async function handleInternalRoute(
     if (!parsed.success) {
       return Response.json({ error: "Invalid complete payload" }, { status: 400 });
     }
-    await completeSyncRequest(env.DB, parsed.data.id, parsed.data.status, parsed.data.result);
+    const completed = await completeSyncRequest(env.DB, parsed.data.id, parsed.data.status, parsed.data.result);
+    if (!completed) return Response.json({ error: "Sync request lease is no longer active" }, { status: 409 });
     return Response.json({ ok: true });
   }
 

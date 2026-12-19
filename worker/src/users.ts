@@ -315,7 +315,7 @@ export async function saveUserGarminTokens(
            SET garmin_is_cn = ?, garmin_email = COALESCE(?, garmin_email),
                garmin_tokens_enc = ?, garmin_token_version = ?, garmin_token_status = 'ok',
                garmin_last_error = NULL, updated_at = ?
-           WHERE user_id = ? AND garmin_token_version = ?`,
+           WHERE user_id = ? AND garmin_token_version = ? AND garmin_tokens_enc IS NOT NULL`,
         ).bind(input.isCn ? 1 : 0, input.garminEmail ?? null, enc, tokenVersion, nowIso, userId, expectedTokenVersion);
   const result = await statement.run();
   return (result.meta.changes ?? 0) > 0;
@@ -414,6 +414,7 @@ export async function wipeUserGarminData(db: D1Database, userId: string): Promis
       .prepare(
         `UPDATE users
          SET garmin_tokens_enc = NULL,
+             garmin_token_version = lower(hex(randomblob(16))),
              garmin_email = NULL,
              garmin_token_status = 'unlinked',
              garmin_last_error = NULL,

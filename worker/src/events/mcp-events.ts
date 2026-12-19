@@ -310,8 +310,10 @@ async function postWebhook(
   body: string,
   fetchImpl?: typeof fetch,
 ): Promise<{ status: number; ok: boolean; body: string }> {
+  const callback = validateCallbackUrl(url, env.ALLOW_LOCAL_WEBHOOKS === "true");
+  callback.hash = "";
   if (fetchImpl) {
-    const resp = await fetchImpl(url, {
+    const resp = await fetchImpl(callback.href, {
       method: "POST",
       redirect: "manual",
       headers,
@@ -325,7 +327,7 @@ async function postWebhook(
   if (!baseUrl) throw new Error("Webhook egress relay is not configured");
   const path = "/auth/webhook";
   const relayBody = JSON.stringify({
-    url,
+    url: callback.href,
     headers,
     body,
     allow_local: env.ALLOW_LOCAL_WEBHOOKS === "true",

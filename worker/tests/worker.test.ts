@@ -424,12 +424,13 @@ describe("Multi-tenant Family & Friends isolation (invites, encrypted tokens, MC
 
     const staleTime = new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString();
     await db.prepare("UPDATE sync_requests SET started_at = ?, heartbeat_at = ? WHERE id = ?")
-      .bind(staleTime, staleTime, queued.id).run();
+      .bind(staleTime, new Date().toISOString(), queued.id).run();
     expect(await heartbeatSyncRequest(db, queued.id)).toBe(true);
     expect((await enqueueSyncRequest(db, "owner", "retry")).deduplicated).toBe(true);
 
     await db.prepare("UPDATE sync_requests SET heartbeat_at = ? WHERE id = ?")
       .bind(staleTime, queued.id).run();
+    expect(await heartbeatSyncRequest(db, queued.id)).toBe(false);
     const replacement = await enqueueSyncRequest(db, "owner", "retry");
     expect(replacement.deduplicated).toBe(false);
     expect(await isSyncRequestActive(db, queued.id, "owner")).toBe(false);
@@ -452,6 +453,14 @@ describe("Multi-tenant Family & Friends isolation (invites, encrypted tokens, MC
     const overlongStartedAt = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString();
     await db.prepare("UPDATE sync_requests SET started_at = ?, heartbeat_at = ? WHERE id = ?")
       .bind(overlongStartedAt, new Date().toISOString(), replacement.id).run();
+    expect(await isSyncRequestActive(db, replacement.id, "owner")).toBe(false);
+    const rejected = await signedInternalCall(makeTestEnv(db), "/internal/ingest", "POST", {
+      synced_at: new Date().toISOString(), sync_request_id: replacement.id,
+      gear: [{ gear_uuid: "old", display_name: "old" }],
+    });
+    expect(rejected.status).toBe(409);
+    expect(await db.prepare("SELECT * FROM gear").first()).toBeNull();
+    expect(await heartbeatSyncRequest(db, replacement.id)).toBe(false);
     expect((await enqueueSyncRequest(db, "owner", "retry")).deduplicated).toBe(false);
   });
 
@@ -460,16 +469,58 @@ describe("Multi-tenant Family & Friends isolation (invites, encrypted tokens, MC
     const env = makeTestEnv(db);
     const queued = await enqueueSyncRequest(db, "owner", "test");
     await claimNextSyncRequest(db);
-    await db.prepare("UPDATE sync_requests SET status = 'failed' WHERE id = ?").bind(queued.id).run();
+    const batch = db.batch.bind(db);
+    db.batch = async (statements) => {
+      await db.prepare("UPDATE sync_requests SET status = 'failed' WHERE id = ?").bind(queued.id).run();
+      return batch(statements);
+    };
 
     const response = await signedInternalCall(env, "/internal/ingest", "POST", {
       user_id: "owner",
       synced_at: new Date().toISOString(),
       sync_request_id: queued.id,
-      activities: [],
+      daily_metrics: [{ date: "2026-12-18", sleep_score: 42 }],
+      token_version: null,
+      refreshed_tokens_json: "obsolete",
     });
     expect(response.status).toBe(409);
+    expect(await db.prepare("SELECT * FROM daily_metrics").first()).toBeNull();
+    expect((await getUserDecryptedGarminTokens(env, "owner"))?.tokens_json).toBeNull();
     expect(await isSyncRequestActive(db, queued.id, "owner")).toBe(false);
+  });
+
+  it("returns only the token version written by each chunk and fences a wipe", async () => {
+    const env = makeTestEnv(createSqliteD1());
+    const push = async (version: string | null, value: string) => {
+      const response = await signedInternalCall(env, "/internal/ingest", "POST", {
+        synced_at: new Date().toISOString(), is_backfill: true,
+        token_version: version, refreshed_tokens_json: value,
+      });
+      return (await response.json() as { token_version?: string }).token_version;
+    };
+    const initial = await push(null, "first");
+    expect(initial).toBeTruthy();
+    const next = await push(initial!, "second");
+    expect(next).toBeTruthy();
+    expect(next).not.toBe(initial);
+    expect(await push(initial!, "stale")).toBeUndefined();
+    expect((await getUserDecryptedGarminTokens(env, "owner"))?.tokens_json).toBe("second");
+    await wipeUserGarminData(env.DB, "owner");
+    expect(await push(next!, "obsolete")).toBeUndefined();
+    expect(await push(null, "fallback")).toBeUndefined();
+    expect((await getUserDecryptedGarminTokens(env, "owner"))?.tokens_json).toBeNull();
+  });
+
+  it("sends the WHATWG host and escaped path for international callbacks", async () => {
+    const urls: string[] = [];
+    await mcpRpc(makeTestEnv(createSqliteD1()), OWNER_AUTH, "events/subscribe", {
+      name: "garmin.workout.completed",
+      delivery: { mode: "webhook", url: "https://faß.example/中文?q=雪#fragment", secret: "whsec_YSB0ZXN0IHNlY3JldA==" },
+    }, async (url, init) => {
+      urls.push(String(url));
+      return Response.json({ challenge: JSON.parse(String(init?.body)).challenge });
+    });
+    expect(urls).toEqual(["https://xn--fa-hia.example/%E4%B8%AD%E6%96%87?q=%E9%9B%AA"]);
   });
 
   it("rejects oversized events before reserving their deduplication key", async () => {
