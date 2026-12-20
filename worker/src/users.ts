@@ -13,6 +13,9 @@ import type { Env, InviteTokenRow, UserRow } from "./types";
 const SESSION_COOKIE_NAME = "garmin_session";
 const SESSION_TTL_SECONDS = 14 * 24 * 3600; // 14 days
 
+export const currentGarminBinding = `status = 'active' AND garmin_token_version IS ?
+  AND (garmin_tokens_enc IS NOT NULL OR (user_id = 'owner' AND garmin_token_version IS NULL))`;
+
 export function getTokenEncryptionKey(env: Env): string {
   const key = env.TOKEN_ENCRYPTION_KEY || env.COOKIE_ENCRYPTION_KEY;
   if (!key || key.length < 16) {
@@ -285,27 +288,55 @@ export async function saveUserGarminTokens(
   env: Env,
   userId: string,
   input: { isCn: boolean; garminEmail?: string | null; rawTokensJson: string },
-): Promise<void> {
+  expectedTokenVersion?: string | null,
+): Promise<boolean> {
   const enc = await encryptSecret(getTokenEncryptionKey(env), input.rawTokensJson);
   const nowIso = new Date().toISOString();
-  await env.DB.prepare(
-    `UPDATE users
+  const tokenVersion = randomId("tok");
+  const statement = expectedTokenVersion === undefined
+    ? env.DB.prepare(
+        `UPDATE users
      SET garmin_is_cn = ?,
          garmin_email = COALESCE(?, garmin_email),
          garmin_tokens_enc = ?,
+         garmin_token_version = ?,
          garmin_token_status = 'ok',
          garmin_last_error = NULL,
          updated_at = ?
      WHERE user_id = ?`,
-  )
-    .bind(input.isCn ? 1 : 0, input.garminEmail ?? null, enc, nowIso, userId)
-    .run();
+      ).bind(input.isCn ? 1 : 0, input.garminEmail ?? null, enc, tokenVersion, nowIso, userId)
+    : expectedTokenVersion === null
+      ? env.DB.prepare(
+          `UPDATE users
+           SET garmin_is_cn = ?, garmin_email = COALESCE(?, garmin_email),
+               garmin_tokens_enc = ?, garmin_token_version = ?, garmin_token_status = 'ok',
+               garmin_last_error = NULL, updated_at = ?
+           WHERE user_id = ? AND garmin_token_version IS NULL AND garmin_tokens_enc IS NULL`,
+        ).bind(input.isCn ? 1 : 0, input.garminEmail ?? null, enc, tokenVersion, nowIso, userId)
+      : env.DB.prepare(
+          `UPDATE users
+           SET garmin_is_cn = ?, garmin_email = COALESCE(?, garmin_email),
+               garmin_tokens_enc = ?, garmin_token_version = ?, garmin_token_status = 'ok',
+               garmin_last_error = NULL, updated_at = ?
+           WHERE user_id = ? AND garmin_token_version = ? AND garmin_tokens_enc IS NOT NULL`,
+        ).bind(input.isCn ? 1 : 0, input.garminEmail ?? null, enc, tokenVersion, nowIso, userId, expectedTokenVersion);
+  if (expectedTokenVersion === undefined) {
+    const results = await env.DB.batch([
+      statement,
+      env.DB.prepare(`UPDATE sync_requests SET status = 'failed', completed_at = ?, result_json = ?
+        WHERE user_id = ? AND status IN ('pending', 'running')`)
+        .bind(nowIso, JSON.stringify({ error: "Garmin account binding replaced" }), userId),
+    ]);
+    return Boolean(results[0]?.meta.changes);
+  }
+  const result = await statement.run();
+  return (result.meta.changes ?? 0) > 0;
 }
 
 export async function getUserDecryptedGarminTokens(
   env: Env,
   userId: string,
-): Promise<{ is_cn: boolean; tokens_json: string | null; timezone: string } | null> {
+): Promise<{ is_cn: boolean; tokens_json: string | null; token_version: string | null; timezone: string } | null> {
   const user = await getUserById(env.DB, userId);
   if (!user || user.status !== "active") return null;
   const tokensJson = user.garmin_tokens_enc
@@ -314,6 +345,7 @@ export async function getUserDecryptedGarminTokens(
   return {
     is_cn: user.garmin_is_cn === 1,
     tokens_json: tokensJson,
+    token_version: user.garmin_token_version,
     timezone: user.timezone || "Asia/Shanghai",
   };
 }
@@ -325,7 +357,7 @@ export async function listActiveSyncUsers(db: D1Database) {
               CASE WHEN garmin_tokens_enc IS NOT NULL THEN 1 ELSE 0 END AS has_db_tokens
        FROM users
        WHERE status = 'active'
-         AND (garmin_tokens_enc IS NOT NULL OR user_id = 'owner')`,
+         AND (garmin_tokens_enc IS NOT NULL OR (user_id = 'owner' AND garmin_token_version IS NULL))`,
     )
     .all<{
       user_id: string;
@@ -343,20 +375,20 @@ export async function updateUserSyncHealth(
   userId: string,
   tokenStatus: string,
   lastError: string | null,
-  lastSyncAt?: string,
+  tokenVersion: string | null,
 ) {
   const nowIso = new Date().toISOString();
-  await db
+  const result = await db
     .prepare(
       `UPDATE users
        SET garmin_token_status = ?,
            garmin_last_error = ?,
-           garmin_last_sync_at = COALESCE(?, garmin_last_sync_at),
            updated_at = ?
-       WHERE user_id = ?`,
+       WHERE user_id = ? AND ${currentGarminBinding}`,
     )
-    .bind(tokenStatus, lastError, lastSyncAt ?? null, nowIso, userId)
+    .bind(tokenStatus, lastError, nowIso, userId, tokenVersion)
     .run();
+  return Boolean(result.meta.changes);
 }
 
 export async function setUserStatus(
@@ -394,6 +426,7 @@ export async function wipeUserGarminData(db: D1Database, userId: string): Promis
       .prepare(
         `UPDATE users
          SET garmin_tokens_enc = NULL,
+             garmin_token_version = lower(hex(randomblob(16))),
              garmin_email = NULL,
              garmin_token_status = 'unlinked',
              garmin_last_error = NULL,

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  buildSignedIngestHeaders,
   canonicalJson,
   hashCanonical,
   randomId,
@@ -219,22 +220,74 @@ export function validateCallbackUrl(rawUrl: string, allowLocal: boolean): URL {
     throw new McpEventsRpcError(-32602, "Webhook callback URL must use http:// or https://");
   }
   if (!allowLocal) {
-    const host = parsed.hostname.toLowerCase();
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    const ipv6 = host.includes(":");
+    const ipv6Blocked = ipv6 && isForbiddenIpv6(host);
     if (
       host === "localhost" ||
       host.endsWith(".local") ||
       host.endsWith(".internal") ||
-      host === "::1" ||
-      host === "[::1]" ||
+      ipv6Blocked ||
       isPrivateIpv4(host) ||
-      host.startsWith("fc") ||
-      host.startsWith("fd") ||
-      host.startsWith("fe80")
+      isNonPublicIpv4(host)
     ) {
       throw new McpEventsRpcError(-32602, "Webhook callback URL targets a forbidden private/local host");
     }
   }
   return parsed;
+}
+
+function isForbiddenIpv6(host: string): boolean {
+  let value = host.toLowerCase();
+  if (value.includes(".")) {
+    const tail = /(?:^|:)(\d+\.\d+\.\d+\.\d+)$/.exec(value);
+    if (!tail) return false;
+    const octets = tail[1]!.split(".").map(Number);
+    if (octets.some((octet) => octet > 255)) return false;
+    value = `${value.slice(0, -tail[1]!.length)}${((octets[0]! << 8) | octets[1]!).toString(16)}:${((octets[2]! << 8) | octets[3]!).toString(16)}`;
+  }
+  const halves = value.split("::");
+  if (halves.length > 2) return true;
+  const left = halves[0] ? halves[0].split(":") : [];
+  const right = halves[1] ? halves[1].split(":") : [];
+  const groups = halves.length === 1 ? left : [...left, ...Array(8 - left.length - right.length).fill("0"), ...right];
+  if (groups.length !== 8 || groups.some((group) => !/^[0-9a-f]{1,4}$/.test(group))) return true;
+  const numbers = groups.map((group) => Number.parseInt(group, 16));
+  if (numbers.every((group) => group === 0) || numbers.slice(0, 7).every((group) => group === 0) && numbers[7] === 1) return true;
+  if ((numbers[0]! & 0xfe00) === 0xfc00 || (numbers[0]! & 0xffc0) === 0xfe80 || (numbers[0]! & 0xffc0) === 0xfec0 || numbers[0]! >= 0xff00) return true;
+  if (numbers[0] === 0x0100 && numbers.slice(1, 4).every((group) => group === 0)) return true;
+  if (numbers[0] === 0x0064 && numbers[1] === 0xff9b && numbers[2] === 1) return true;
+  if (numbers[0] === 0x3fff && (numbers[1]! & 0xf000) === 0) return true;
+  if (numbers[0] === 0x2001 && (numbers[1] === 0 || numbers[1] === 0x0db8)) return true;
+  if (numbers[0] === 0x2002) {
+    const embeddedIpv4 = `${numbers[1]! >> 8}.${numbers[1]! & 255}.${numbers[2]! >> 8}.${numbers[2]! & 255}`;
+    if (isPrivateIpv4(embeddedIpv4) || isNonPublicIpv4(embeddedIpv4)) return true;
+  }
+  const mapped = numbers.slice(0, 5).every((group) => group === 0) && numbers[5] === 0xffff;
+  const translated = numbers.slice(0, 4).every((group) => group === 0) && numbers[4] === 0xffff && numbers[5] === 0;
+  const compatible = numbers.slice(0, 6).every((group) => group === 0);
+  const nat64 = numbers[0] === 0x0064 && numbers[1] === 0xff9b && numbers.slice(2, 6).every((group) => group === 0);
+  if (mapped || translated || compatible || nat64) {
+    const ipv4 = `${numbers[6]! >> 8}.${numbers[6]! & 255}.${numbers[7]! >> 8}.${numbers[7]! & 255}`;
+    return isPrivateIpv4(ipv4) || isNonPublicIpv4(ipv4);
+  }
+  return false;
+}
+
+function isNonPublicIpv4(host: string): boolean {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!m || m.slice(1).some((part) => Number(part) > 255)) return false;
+  const first = Number(m[1]);
+  const second = Number(m[2]);
+  const third = Number(m[3]);
+  const fourth = Number(m[4]);
+  return (first === 192 && second === 0 && third === 0 && fourth !== 9 && fourth !== 10) ||
+    (first === 192 && second === 0 && third === 2) ||
+    (first === 192 && second === 88 && third === 99) ||
+    (first === 198 && (second === 18 || second === 19)) ||
+    (first === 198 && second === 51 && third === 100) ||
+    (first === 203 && second === 0 && third === 113) ||
+    first >= 224;
 }
 
 function isPrivateIpv4(host: string): boolean {
@@ -251,23 +304,68 @@ function isPrivateIpv4(host: string): boolean {
 }
 
 async function postWebhook(
+  env: Env,
   url: string,
   headers: Record<string, string>,
   body: string,
   fetchImpl?: typeof fetch,
 ): Promise<{ status: number; ok: boolean; body: string }> {
-  const doFetch = fetchImpl ?? fetch;
-  const resp = await doFetch(url, {
-    method: "POST",
-    redirect: "manual",
+  const callback = validateCallbackUrl(url, env.ALLOW_LOCAL_WEBHOOKS === "true");
+  callback.hash = "";
+  if (fetchImpl) {
+    const resp = await fetchImpl(callback.href, {
+      method: "POST",
+      redirect: "manual",
+      headers,
+      body,
+    });
+    const text = await resp.text().catch(() => "");
+    return { status: resp.status, ok: resp.ok, body: text };
+  }
+
+  const baseUrl = env.SYNC_AUTH_URL?.replace(/\/+$/, "");
+  if (!baseUrl) throw new Error("Webhook egress relay is not configured");
+  const path = "/auth/webhook";
+  const relayBody = JSON.stringify({
+    url: callback.href,
     headers,
     body,
+    allow_local: env.ALLOW_LOCAL_WEBHOOKS === "true",
   });
-  const text = await resp.text().catch(() => "");
-  return { status: resp.status, ok: resp.ok, body: text };
+  const signedHeaders = await buildSignedIngestHeaders(
+    env.INGEST_SECRET,
+    "POST",
+    path,
+    relayBody,
+  );
+  const relayResponse = await fetch(`${baseUrl}${path}`, {
+    method: "POST",
+    redirect: "error",
+    headers: signedHeaders,
+    body: relayBody,
+  });
+  const relayText = await relayResponse.text().catch(() => "");
+  if (!relayResponse.ok) {
+    throw new Error(`Webhook egress relay failed (HTTP ${relayResponse.status})`);
+  }
+  let result: { status?: unknown; ok?: unknown; body?: unknown };
+  try {
+    result = JSON.parse(relayText) as typeof result;
+  } catch {
+    throw new Error("Webhook egress relay returned invalid JSON");
+  }
+  if (typeof result.status !== "number" || typeof result.ok !== "boolean") {
+    throw new Error("Webhook egress relay returned an invalid response");
+  }
+  return {
+    status: result.status,
+    ok: result.ok,
+    body: typeof result.body === "string" ? result.body : "",
+  };
 }
 
 async function sendVerificationChallenge(
+  env: Env,
   callbackUrl: string,
   secret: string,
   subscriptionId: string,
@@ -282,6 +380,7 @@ async function sendVerificationChallenge(
   let resp: { status: number; ok: boolean; body: string };
   try {
     resp = await postWebhook(
+      env,
       callbackUrl,
       {
         "Content-Type": "application/json",
@@ -383,7 +482,7 @@ export async function handleEventsSubscribe(
     existing.signing_secret === resolvedSecret;
 
   if (!isLeaseRefresh) {
-    await sendVerificationChallenge(resolvedUrl, resolvedSecret, subscriptionId, fetchImpl);
+    await sendVerificationChallenge(env, resolvedUrl, resolvedSecret, subscriptionId, fetchImpl);
   }
 
   const effectiveTtl = Math.min(MAX_TTL_MS, Math.max(60_000, ttlMs ?? DEFAULT_TTL_MS));
@@ -528,6 +627,10 @@ export async function emitMcpEvent(
 ): Promise<{ emitted: boolean; eventId?: string; delivered: number; failed: number }> {
   const nowIso = new Date().toISOString();
   const eventId = randomId("evt");
+  const payloadObj = { eventId, name: eventName, timestamp: nowIso, data, cursor: "9223372036854775807" as string | null };
+  if (new TextEncoder().encode(JSON.stringify(payloadObj)).byteLength > MAX_WEBHOOK_BYTES) {
+    throw new Error(`MCP Event payload for ${eventName} exceeds 256 KiB limit`);
+  }
 
   const existing = await env.DB.prepare(
     "SELECT event_id FROM mcp_events_log WHERE user_id = ? AND dedup_key = ?",
@@ -562,17 +665,8 @@ export async function emitMcpEvent(
     .bind(userId, eventName, nowIso)
     .all<EventSubscriptionRow>();
 
-  const payloadObj = {
-    eventId,
-    name: eventName,
-    timestamp: nowIso,
-    data,
-    cursor,
-  };
+  payloadObj.cursor = cursor;
   const rawBody = JSON.stringify(payloadObj);
-  if (new TextEncoder().encode(rawBody).byteLength > MAX_WEBHOOK_BYTES) {
-    throw new Error(`MCP Event payload for ${eventName} exceeds 256 KiB limit`);
-  }
 
   let delivered = 0;
   let failed = 0;
@@ -595,6 +689,7 @@ export async function emitMcpEvent(
       );
 
       const resp = await postWebhook(
+        env,
         sub.callback_url,
         {
           "Content-Type": "application/json",
@@ -713,6 +808,9 @@ export async function redeliverEventById(
     cursor: String(row.seq),
   };
   const rawBody = JSON.stringify(payloadObj);
+  if (new TextEncoder().encode(rawBody).byteLength > MAX_WEBHOOK_BYTES) {
+    throw new Error(`MCP Event payload for ${row.event_name} exceeds 256 KiB limit`);
+  }
   const attempts: Array<{
     subscriptionId: string;
     status: number | null;
@@ -722,6 +820,12 @@ export async function redeliverEventById(
   }> = [];
 
   for (const sub of subsRes.results ?? []) {
+    try {
+      validateCallbackUrl(sub.callback_url, env.ALLOW_LOCAL_WEBHOOKS === "true");
+    } catch (err) {
+      attempts.push({ subscriptionId: sub.subscription_id, status: null, ok: false, error: err instanceof Error ? err.message : String(err) });
+      continue;
+    }
     const filters = safeJsonParse<Record<string, unknown>>(sub.arguments_json, {});
     if (!matchesEventFilters(row.event_name, filters, data)) continue;
     try {
@@ -733,6 +837,7 @@ export async function redeliverEventById(
         rawBody,
       );
       const resp = await postWebhook(
+        env,
         sub.callback_url,
         {
           "Content-Type": "application/json",

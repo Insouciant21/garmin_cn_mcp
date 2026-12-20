@@ -10,6 +10,7 @@ import {
   type ZoneItem,
 } from "./analytics";
 import { randomId } from "./crypto";
+import { currentGarminBinding } from "./users";
 import type {
   ActivityRow,
   BodyMeasurementRow,
@@ -142,8 +143,9 @@ export const IngestBatchSchema = z.object({
   synced_at: z.string().min(1),
   token_status: z.string().default("ok"),
   is_backfill: z.boolean().default(false),
-  sync_request_id: z.string().nullable().optional(),
+  sync_request_id: z.string().min(1).nullable().optional(),
   refreshed_tokens_json: z.string().nullable().optional(),
+  token_version: z.string().max(128).nullable().optional(),
   activities: z.array(ActivityInputSchema).default([]),
   daily_metrics: z.array(DailyMetricInputSchema).default([]),
   body_measurements: z.array(BodyMeasurementInputSchema).default([]),
@@ -162,10 +164,37 @@ export function getLocalDateString(tz: string, date = new Date()): string {
   return formatter.format(date);
 }
 
-export async function upsertIngestBatch(db: D1Database, batch: IngestBatchInput, tz: string) {
+const expiredLease = `(julianday(COALESCE(heartbeat_at, started_at)) <= julianday('now', '-1 day')
+  OR julianday(started_at) <= julianday('now', '-7 days'))`;
+
+export function expireSyncRequests(db: D1Database) {
+  return db.prepare(`UPDATE sync_requests SET status = 'failed', completed_at = ?, result_json = ?
+    WHERE status = 'running' AND ${expiredLease}`)
+    .bind(new Date().toISOString(), JSON.stringify({ error: "Sync request lease expired" }));
+}
+
+export async function upsertIngestBatch(
+  db: D1Database,
+  batch: IngestBatchInput,
+  tz: string,
+  refresh?: { encrypted: string; version: string },
+) {
   const userId = batch.user_id || "owner";
   const nowIso = new Date().toISOString();
   const newActivityIds: string[] = [];
+  const writes: D1PreparedStatement[] = [];
+  const binding = `EXISTS (SELECT 1 FROM users WHERE user_id = ? AND ${currentGarminBinding})`;
+  const bindingArgs = [userId, batch.token_version ?? null];
+  let guard = binding;
+  const leaseArgs = [...bindingArgs];
+  if (batch.sync_request_id) {
+    writes.push(expireSyncRequests(db));
+    writes.push(db.prepare(`UPDATE sync_requests SET status = 'failed', completed_at = ?, result_json = ?
+      WHERE id = ? AND user_id = ? AND status = 'running' AND NOT ${binding}`)
+      .bind(nowIso, JSON.stringify({ error: "Garmin binding changed" }), batch.sync_request_id, userId, ...bindingArgs));
+    guard += " AND EXISTS (SELECT 1 FROM sync_requests WHERE id = ? AND user_id = ? AND status = 'running')";
+    leaseArgs.push(batch.sync_request_id, userId);
+  }
 
   for (const act of batch.activities) {
     const existing = await db
@@ -178,7 +207,7 @@ export async function upsertIngestBatch(db: D1Database, batch: IngestBatchInput,
     const isNew = !existing;
     const emittedFlag = existing ? existing.workout_event_emitted : batch.is_backfill ? 1 : 0;
 
-    await db
+    writes.push(db
       .prepare(
         `INSERT INTO activities (
           user_id, activity_id, start_time_utc, start_time_local, activity_name,
@@ -190,10 +219,10 @@ export async function upsertIngestBatch(db: D1Database, batch: IngestBatchInput,
           sport_metrics_json, splits_json, hr_zones_json, power_zones_json,
           exercise_sets_json, weather_json, gear_json, raw_summary_json,
           workout_event_emitted, ingested_at, updated_at
-        ) VALUES (
+        ) SELECT
           ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-        )
+        WHERE ${guard}
         ON CONFLICT(user_id, activity_id) DO UPDATE SET
           start_time_utc = excluded.start_time_utc,
           start_time_local = excluded.start_time_local,
@@ -277,8 +306,8 @@ export async function upsertIngestBatch(db: D1Database, batch: IngestBatchInput,
         emittedFlag,
         nowIso,
         nowIso,
-      )
-      .run();
+        ...leaseArgs,
+      ));
 
     if (isNew && !batch.is_backfill) {
       newActivityIds.push(act.activity_id);
@@ -309,7 +338,7 @@ export async function upsertIngestBatch(db: D1Database, batch: IngestBatchInput,
       !batch.is_backfill && !alreadyEmitted && hasMorningReadiness && dm.date === todayLocal;
     const emittedFlag = alreadyEmitted || batch.is_backfill ? 1 : 0;
 
-    await db
+    writes.push(db
       .prepare(
         `INSERT INTO daily_metrics (
           user_id, date, sleep_score, sleep_seconds, deep_sleep_s, light_sleep_s, rem_sleep_s, awake_s,
@@ -323,10 +352,10 @@ export async function upsertIngestBatch(db: D1Database, batch: IngestBatchInput,
           vo2max_running, vo2max_cycling, endurance_score, hill_score,
           lactate_threshold_hr, lactate_threshold_speed_mps, raw_json,
           readiness_event_emitted, updated_at
-        ) VALUES (
+        ) SELECT
           ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-        )
+        WHERE ${guard}
         ON CONFLICT(user_id, date) DO UPDATE SET
           sleep_score = COALESCE(excluded.sleep_score, daily_metrics.sleep_score),
           sleep_seconds = COALESCE(excluded.sleep_seconds, daily_metrics.sleep_seconds),
@@ -371,7 +400,10 @@ export async function upsertIngestBatch(db: D1Database, batch: IngestBatchInput,
           hill_score = COALESCE(excluded.hill_score, daily_metrics.hill_score),
           lactate_threshold_hr = COALESCE(excluded.lactate_threshold_hr, daily_metrics.lactate_threshold_hr),
           lactate_threshold_speed_mps = COALESCE(excluded.lactate_threshold_speed_mps, daily_metrics.lactate_threshold_speed_mps),
-          raw_json = excluded.raw_json,
+          raw_json = CASE
+            WHEN excluded.raw_json IS NULL OR excluded.raw_json = '{}' THEN daily_metrics.raw_json
+            ELSE excluded.raw_json
+          END,
           updated_at = excluded.updated_at`,
       )
       .bind(
@@ -423,8 +455,8 @@ export async function upsertIngestBatch(db: D1Database, batch: IngestBatchInput,
         JSON.stringify(dm.raw),
         emittedFlag,
         nowIso,
-      )
-      .run();
+        ...leaseArgs,
+      ));
 
     if (shouldEmit) {
       newlyReadyDailyDates.push(dm.date);
@@ -432,12 +464,14 @@ export async function upsertIngestBatch(db: D1Database, batch: IngestBatchInput,
   }
 
   for (const bm of batch.body_measurements) {
-    await db
+    writes.push(db
       .prepare(
         `INSERT INTO body_measurements (
           user_id, measured_at_utc, date, weight_kg, bmi, body_fat_pct, muscle_mass_kg,
           bone_mass_kg, body_water_pct, visceral_fat, metabolic_age, source_type, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) SELECT
+          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        WHERE ${guard}
         ON CONFLICT(user_id, measured_at_utc) DO UPDATE SET
           weight_kg = excluded.weight_kg,
           bmi = excluded.bmi,
@@ -464,17 +498,19 @@ export async function upsertIngestBatch(db: D1Database, batch: IngestBatchInput,
         bm.metabolic_age ?? null,
         bm.source_type ?? null,
         nowIso,
-      )
-      .run();
+        ...leaseArgs,
+      ));
   }
 
   for (const g of batch.gear) {
-    await db
+    writes.push(db
       .prepare(
         `INSERT INTO gear (
           user_id, gear_uuid, display_name, brand, model, gear_type, status,
           date_begin, date_end, max_distance_m, total_distance_m, total_activities, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) SELECT
+          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        WHERE ${guard}
         ON CONFLICT(user_id, gear_uuid) DO UPDATE SET
           display_name = excluded.display_name,
           brand = excluded.brand,
@@ -502,25 +538,32 @@ export async function upsertIngestBatch(db: D1Database, batch: IngestBatchInput,
         g.total_distance_m ?? null,
         g.total_activities ?? null,
         nowIso,
-      )
-      .run();
+        ...leaseArgs,
+      ));
   }
 
-  await db
+  const healthIndex = writes.length;
+  writes.push(db
     .prepare(
       `UPDATE users
        SET garmin_token_status = ?, garmin_last_error = NULL, garmin_last_sync_at = ?, updated_at = ?
-       WHERE user_id = ?`,
+       WHERE user_id = ? AND ${guard}`,
     )
-    .bind(batch.token_status, batch.synced_at, nowIso, userId)
-    .run();
+    .bind(batch.token_status, batch.synced_at, nowIso, userId, ...leaseArgs));
 
-  if (batch.sync_request_id) {
-    await db
+  const refreshIndex = writes.length;
+  if (refresh) {
+    writes.push(db.prepare(`UPDATE users SET garmin_tokens_enc = ?, garmin_token_version = ?
+      WHERE user_id = ? AND ${guard}`)
+      .bind(refresh.encrypted, refresh.version, userId, ...leaseArgs));
+  }
+
+  if (batch.sync_request_id && !batch.is_backfill) {
+    writes.push(db
       .prepare(
         `UPDATE sync_requests
          SET status = 'completed', completed_at = ?, result_json = ?
-         WHERE id = ? AND user_id = ?`,
+         WHERE id = ? AND user_id = ? AND status = 'running'`,
       )
       .bind(
         nowIso,
@@ -530,14 +573,16 @@ export async function upsertIngestBatch(db: D1Database, batch: IngestBatchInput,
         }),
         batch.sync_request_id,
         userId,
-      )
-      .run();
+      ));
   }
 
+  const results = await db.batch(writes);
+  if (!results[healthIndex]?.meta.changes) return null;
   const alerts = batch.is_backfill ? [] : await evaluateRecentAlerts(db, userId);
 
   return {
     userId,
+    tokenVersion: refresh && results[refreshIndex]?.meta.changes ? refresh.version : undefined,
     upserted: {
       activities: batch.activities.length,
       new_activities: newActivityIds.length,
@@ -594,6 +639,7 @@ export async function enqueueSyncRequest(
   lookbackDays = 2,
   jobType: "incremental" | "backfill" = "incremental",
 ) {
+  await expireSyncRequests(db).run();
   const existing = await db
     .prepare(
       `SELECT id, user_id, job_type, requested_at, lookback_days, status
@@ -636,10 +682,15 @@ export async function enqueueSyncRequest(
 }
 
 export async function claimNextSyncRequest(db: D1Database) {
-  const row = await db
+  const nowIso = new Date().toISOString();
+  return db
     .prepare(
-      "SELECT id, user_id, job_type, requested_at, lookback_days FROM sync_requests WHERE status = 'pending' ORDER BY requested_at ASC LIMIT 1",
+      `UPDATE sync_requests SET status = 'running', started_at = ?, heartbeat_at = ?
+       WHERE id = (SELECT id FROM sync_requests WHERE status = 'pending' ORDER BY requested_at ASC LIMIT 1)
+         AND status = 'pending'
+       RETURNING id, user_id, job_type, requested_at, lookback_days`,
     )
+    .bind(nowIso, nowIso)
     .first<{
       id: string;
       user_id: string;
@@ -647,12 +698,27 @@ export async function claimNextSyncRequest(db: D1Database) {
       requested_at: string;
       lookback_days: number;
     }>();
-  if (!row) return null;
-  await db
-    .prepare("UPDATE sync_requests SET status = 'running' WHERE id = ? AND status = 'pending'")
-    .bind(row.id)
-    .run();
-  return row;
+}
+
+export async function heartbeatSyncRequest(db: D1Database, id: string): Promise<boolean> {
+  const results = await db.batch([
+    expireSyncRequests(db),
+    db.prepare("UPDATE sync_requests SET heartbeat_at = ? WHERE id = ? AND status = 'running'")
+      .bind(new Date().toISOString(), id),
+  ]);
+  return Boolean(results[1]?.meta.changes);
+}
+
+export async function isSyncRequestActive(
+  db: D1Database,
+  id: string,
+  userId: string,
+): Promise<boolean> {
+  const active = await db
+    .prepare(`SELECT 1 AS active FROM sync_requests WHERE id = ? AND user_id = ? AND status = 'running' AND NOT ${expiredLease}`)
+    .bind(id, userId)
+    .first<{ active: number }>();
+  return active !== null;
 }
 
 export async function completeSyncRequest(
@@ -662,10 +728,12 @@ export async function completeSyncRequest(
   result: unknown,
 ) {
   const nowIso = new Date().toISOString();
-  await db
-    .prepare("UPDATE sync_requests SET status = ?, completed_at = ?, result_json = ? WHERE id = ?")
-    .bind(status, nowIso, JSON.stringify(result ?? {}), id)
-    .run();
+  const results = await db.batch([
+    expireSyncRequests(db),
+    db.prepare("UPDATE sync_requests SET status = ?, completed_at = ?, result_json = ? WHERE id = ? AND status = 'running'")
+      .bind(status, nowIso, JSON.stringify(result ?? {}), id),
+  ]);
+  return Boolean(results[1]?.meta.changes);
 }
 
 export async function getDailyReadiness(db: D1Database, userId: string, dateStr: string) {

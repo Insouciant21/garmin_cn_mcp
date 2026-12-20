@@ -48,9 +48,11 @@ class GarminCNClient:
         tokenstore: Path | None = None,
         is_cn: bool = True,
         tokens_json: str | None = None,
+        token_version: str | None = None,
     ) -> None:
         self.tokenstore = tokenstore.expanduser() if tokenstore else None
         self.tokens_json = tokens_json
+        self.token_version = token_version
         self.is_cn = is_cn
         self._client: Garmin | None = None
         self._profile_number: str | None = None

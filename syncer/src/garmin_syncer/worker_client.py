@@ -14,6 +14,10 @@ import httpx
 from .models import IngestBatch
 
 
+class SyncRequestLeaseLostError(RuntimeError):
+    pass
+
+
 def sign_ingest_request(secret: str, timestamp: str, method: str, path: str, body: bytes) -> str:
     """Compute hex HMAC-SHA256 over `<ts>.<METHOD>.<path>.<sha256(body)>`."""
     body_hash = hashlib.sha256(body).hexdigest()
@@ -47,6 +51,8 @@ class WorkerClient:
             content=body,
             headers=self._headers("POST", path, body),
         )
+        if resp.status_code == 409:
+            raise SyncRequestLeaseLostError(batch.sync_request_id or batch.user_id)
         resp.raise_for_status()
         return resp.json()
 
@@ -93,19 +99,34 @@ class WorkerClient:
             content=body,
             headers=self._headers("POST", path, body),
         )
+        if resp.status_code == 409:
+            raise SyncRequestLeaseLostError(job_id)
         resp.raise_for_status()
+
+    def heartbeat_sync_request(self, job_id: str) -> bool:
+        path = "/internal/sync-requests/heartbeat"
+        body = json.dumps({"id": job_id}).encode("utf-8")
+        resp = self._http.post(
+            f"{self.base_url}{path}",
+            content=body,
+            headers=self._headers("POST", path, body),
+        )
+        resp.raise_for_status()
+        return bool(resp.json().get("active"))
 
     def report_status(
         self,
         token_status: str,
         last_error: str | None = None,
         user_id: str = "owner",
+        token_version: str | None = None,
     ) -> None:
         path = "/internal/syncer-status"
         payload = {
             "user_id": user_id,
             "token_status": token_status,
             "last_error": last_error,
+            "token_version": token_version,
         }
         body = json.dumps(payload).encode("utf-8")
         resp = self._http.post(
@@ -113,4 +134,6 @@ class WorkerClient:
             content=body,
             headers=self._headers("POST", path, body),
         )
+        if resp.status_code == 409:
+            raise SyncRequestLeaseLostError(user_id)
         resp.raise_for_status()

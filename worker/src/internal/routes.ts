@@ -1,9 +1,10 @@
 import { z } from "zod";
-import { verifyIngestSignature } from "../crypto";
+import { encryptSecret, randomId, verifyIngestSignature } from "../crypto";
 import { emitMcpEvent, redeliverEventById } from "../events/mcp-events";
 import {
   claimNextSyncRequest,
   completeSyncRequest,
+  heartbeatSyncRequest,
   formatActivitySummary,
   getKnownActivityIds,
   getKnownDailyDates,
@@ -14,12 +15,13 @@ import {
   getUserById,
   getUserDecryptedGarminTokens,
   listActiveSyncUsers,
-  saveUserGarminTokens,
+  getTokenEncryptionKey,
   updateUserSyncHealth,
 } from "../users";
 import type { ActivityRow, DailyMetricRow, Env } from "../types";
 
 const StatusReportSchema = z.object({
+  token_version: z.string().max(128).nullish(),
   user_id: z.string().min(1).default("owner"),
   token_status: z.string().min(1),
   last_error: z.string().nullable().optional(),
@@ -130,15 +132,16 @@ export async function handleInternalRoute(
 
     const userRow = await getUserById(env.DB, parsed.data.user_id);
     const tz = userRow?.timezone || env.TIMEZONE || "Asia/Shanghai";
-
-    if (parsed.data.refreshed_tokens_json && userRow) {
-      await saveUserGarminTokens(env, parsed.data.user_id, {
-        isCn: userRow.garmin_is_cn === 1,
-        rawTokensJson: parsed.data.refreshed_tokens_json,
-      });
+    const refresh = parsed.data.refreshed_tokens_json && parsed.data.token_version !== undefined && userRow
+      ? {
+          encrypted: await encryptSecret(getTokenEncryptionKey(env), parsed.data.refreshed_tokens_json),
+          version: randomId("tok"),
+        }
+      : undefined;
+    const result = await upsertIngestBatch(env.DB, parsed.data, tz, refresh);
+    if (!result) {
+      return Response.json({ error: "Garmin binding or sync request is no longer active" }, { status: 409 });
     }
-
-    const result = await upsertIngestBatch(env.DB, parsed.data, tz);
 
     if (
       result.newActivityIds.length > 0 ||
@@ -160,6 +163,7 @@ export async function handleInternalRoute(
       ok: true,
       user_id: result.userId,
       upserted: result.upserted,
+      token_version: result.tokenVersion,
       events_queued: {
         workouts: result.newActivityIds.length,
         readiness: result.newlyReadyDailyDates.length,
@@ -221,8 +225,24 @@ export async function handleInternalRoute(
     if (!parsed.success) {
       return Response.json({ error: "Invalid complete payload" }, { status: 400 });
     }
-    await completeSyncRequest(env.DB, parsed.data.id, parsed.data.status, parsed.data.result);
+    const completed = await completeSyncRequest(env.DB, parsed.data.id, parsed.data.status, parsed.data.result);
+    if (!completed) return Response.json({ error: "Sync request lease is no longer active" }, { status: 409 });
     return Response.json({ ok: true });
+  }
+
+  if (url.pathname === "/internal/sync-requests/heartbeat" && request.method === "POST") {
+    let jsonBody: unknown;
+    try {
+      jsonBody = JSON.parse(rawBody);
+    } catch {
+      return Response.json({ error: "Invalid JSON body" }, { status: 400 });
+    }
+    const parsed = z.object({ id: z.string().min(1) }).safeParse(jsonBody);
+    if (!parsed.success) {
+      return Response.json({ error: "Invalid heartbeat payload" }, { status: 400 });
+    }
+    const extended = await heartbeatSyncRequest(env.DB, parsed.data.id);
+    return Response.json({ ok: extended, active: extended });
   }
 
   if (url.pathname === "/internal/syncer-status" && request.method === "POST") {
@@ -236,12 +256,14 @@ export async function handleInternalRoute(
     if (!parsed.success) {
       return Response.json({ error: "Invalid status payload" }, { status: 400 });
     }
-    await updateUserSyncHealth(
+    const updated = await updateUserSyncHealth(
       env.DB,
       parsed.data.user_id,
       parsed.data.token_status,
       parsed.data.last_error ?? null,
+      parsed.data.token_version ?? null,
     );
+    if (!updated) return Response.json({ error: "Garmin binding changed" }, { status: 409 });
     return Response.json({ ok: true });
   }
 

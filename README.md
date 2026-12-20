@@ -17,6 +17,7 @@
 - **`syncer/`（独立 Linux 服务器，Python 3.12+）**：多用户 Garmin 同步守护进程与 Web MFA 认证服务
   - 基于 `python-garminconnect>=0.3` + `curl_cffi` TLS 指纹伪装，支持 `garmin.cn` 与 `garmin.com`
   - 轮询多用户加密 Token（D1 中以 AES-256-GCM 静态加密保存，绝不存储明文密码），错峰增量同步并执行按需 365 天分片历史回填
+  - 排队任务每 5 分钟续租；连续 24 小时无心跳或运行满 7 天即失效。Worker 在续租、写入、完成和重新排队时检查租约，定时任务也会清理过期状态。Syncer 收到租约冲突后停止提交。
   - 内置 HMAC-SHA256 签名的 Web 登录/MFA 认证接口（经反向代理如 Caddy 暴露给 Worker 调用，如 `https://garmin-auth.example.com`）
   - 建议部署在可直连 Garmin 且不被 OpenAI Webhook 地区策略拦截的节点（如美区 VPS），以确保 Worker 触发 MCP Events 推送畅通
 
@@ -35,7 +36,10 @@ garmin_cn_mcp/
 └── worker/                  # Cloudflare Workers MCP + OAuth 2.1 + MCP Events + D1 + Garmin Web UI
     ├── migrations/
     │   ├── 0001_init.sql
-    │   └── 0002_multitenant.sql
+    │   ├── 0002_multitenant.sql
+    │   ├── 0003_sync_request_lease.sql
+    │   ├── 0004_login_limits_and_token_versions.sql
+    │   └── 0005_sync_request_heartbeat.sql
     ├── src/
     ├── tests/
     ├── wrangler.jsonc
@@ -101,7 +105,7 @@ rsync -av --exclude '.venv' --exclude '__pycache__' --exclude '.env' --exclude '
   ./syncer/ <user>@<your-syncer-host>:/opt/garmin-cn-syncer/
 ```
 
-配置 `/opt/garmin-cn-syncer/.env`（参考 `syncer/.env.example`，填写与 Worker 一致的 `INGEST_SECRET` 和 `WORKER_BASE_URL=https://garmin.example.com`），启动容器并通过反向代理（如 Caddy / Nginx）将本机 `127.0.0.1:18790` 暴露为 `https://garmin-auth.example.com`：
+配置 `/opt/garmin-cn-syncer/.env`（参考 `syncer/.env.example`，填写与 Worker 一致的 `INGEST_SECRET` 和 `WORKER_BASE_URL=https://garmin.example.com`），启动容器并通过反向代理（如 Caddy / Nginx）将本机 `127.0.0.1:18790` 暴露为 `https://garmin-auth.example.com`。该 HMAC 认证服务同时负责 MFA 和 webhook 安全中继。中继会解析并校验所有 DNS 地址，固定连接到已校验的 IP，保留 HTTPS 主机名校验，并且不跟随重定向。
 
 ```bash
 ssh <user>@<your-syncer-host> "cd /opt/garmin-cn-syncer && docker compose up -d --build"

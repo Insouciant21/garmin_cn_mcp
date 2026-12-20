@@ -15,6 +15,9 @@ import {
 import { emitMcpEvent, validateCallbackUrl } from "../src/events/mcp-events";
 import { handleInternalRoute } from "../src/internal/routes";
 import { handleMcpHttpRequest } from "../src/mcp/handler";
+import { claimNextSyncRequest, enqueueSyncRequest, heartbeatSyncRequest, IngestBatchSchema, isSyncRequestActive, upsertIngestBatch } from "../src/repository";
+import { registerLoginAttempt, clearLoginFailures } from "../src/auth/login-rate-limit";
+import { isSameOriginPost } from "../src/web/security";
 import {
   acceptInviteAndCreateUser,
   authenticateUser,
@@ -27,13 +30,19 @@ import {
 } from "../src/users";
 import type { AuthProps, Env } from "../src/types";
 
-/** Real SQLite D1 test double running BOTH 0001_init.sql and 0002_multitenant.sql. */
+/** Real SQLite D1 test double running all schema migrations. */
 function createSqliteD1(): D1Database {
   const sqlite = new DatabaseSync(":memory:");
   const m1 = readFileSync(new URL("../migrations/0001_init.sql", import.meta.url), "utf8");
   const m2 = readFileSync(new URL("../migrations/0002_multitenant.sql", import.meta.url), "utf8");
+  const m3 = readFileSync(new URL("../migrations/0003_sync_request_lease.sql", import.meta.url), "utf8");
+  const m4 = readFileSync(new URL("../migrations/0004_login_limits_and_token_versions.sql", import.meta.url), "utf8");
+  const m5 = readFileSync(new URL("../migrations/0005_sync_request_heartbeat.sql", import.meta.url), "utf8");
   sqlite.exec(m1);
   sqlite.exec(m2);
+  sqlite.exec(m3);
+  sqlite.exec(m4);
+  sqlite.exec(m5);
 
   const makeStmt = (sql: string, boundArgs: unknown[] = []): D1PreparedStatement =>
     ({
@@ -275,6 +284,7 @@ describe("Multi-tenant Family & Friends isolation (invites, encrypted tokens, MC
     });
     await signedInternalCall(env, "/internal/ingest", "POST", {
       user_id: alice.user_id,
+      token_version: decrypted!.token_version,
       synced_at: "2026-12-10T03:05:00Z",
       is_backfill: true,
       activities: [
@@ -392,6 +402,245 @@ describe("Multi-tenant Family & Friends isolation (invites, encrypted tokens, MC
   it("rejects private/local callback URLs", () => {
     expect(() => validateCallbackUrl("http://example.com/hook", false)).toThrow();
     expect(() => validateCallbackUrl("https://10.0.0.1/hook", false)).toThrow();
+    expect(() => validateCallbackUrl("https://[::ffff:7f00:1]/hook", false)).toThrow();
+    expect(() => validateCallbackUrl("https://[::ffff:0:7f00:1]/hook", false)).toThrow();
+    expect(() => validateCallbackUrl("https://[64:ff9b::a00:1]/hook", false)).toThrow();
+    expect(() => validateCallbackUrl("https://[2002:a00:1::1]/hook", false)).toThrow();
+    expect(() => validateCallbackUrl("https://[fd00::1]/hook", false)).toThrow();
+    expect(() => validateCallbackUrl("https://192.0.2.8/hook", false)).toThrow();
+    expect(() => validateCallbackUrl("https://198.51.100.4/hook", false)).toThrow();
+    expect(() => validateCallbackUrl("https://192.0.0.9/hook", false)).not.toThrow();
+    expect(() => validateCallbackUrl("https://[2002:808:808::1]/hook", false)).not.toThrow();
+    expect(() => validateCallbackUrl("https://203.0.114.10/hook", false)).not.toThrow();
     expect(() => validateCallbackUrl("https://connectors.api.openai.com/webhook", false)).not.toThrow();
+  });
+
+  it("claims queued sync requests atomically and recovers expired running requests", async () => {
+    const db = createSqliteD1();
+    const queued = await enqueueSyncRequest(db, "owner", "test");
+    const claimed = await claimNextSyncRequest(db);
+    expect(claimed?.id).toBe(queued.id);
+    expect(await isSyncRequestActive(db, queued.id, "owner")).toBe(true);
+    expect(await claimNextSyncRequest(db)).toBeNull();
+
+    const staleTime = new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString();
+    await db.prepare("UPDATE sync_requests SET started_at = ?, heartbeat_at = ? WHERE id = ?")
+      .bind(staleTime, new Date().toISOString(), queued.id).run();
+    expect(await heartbeatSyncRequest(db, queued.id)).toBe(true);
+    expect((await enqueueSyncRequest(db, "owner", "retry")).deduplicated).toBe(true);
+
+    await db.prepare("UPDATE sync_requests SET heartbeat_at = ? WHERE id = ?")
+      .bind(staleTime, queued.id).run();
+    expect(await heartbeatSyncRequest(db, queued.id)).toBe(false);
+    const replacement = await enqueueSyncRequest(db, "owner", "retry");
+    expect(replacement.deduplicated).toBe(false);
+    expect(await isSyncRequestActive(db, queued.id, "owner")).toBe(false);
+
+    await upsertIngestBatch(
+      db,
+      IngestBatchSchema.parse({
+        user_id: "owner",
+        synced_at: new Date().toISOString(),
+        sync_request_id: queued.id,
+      }),
+      "UTC",
+    );
+    const expired = await db.prepare("SELECT status FROM sync_requests WHERE id = ?")
+      .bind(queued.id).first<{ status: string }>();
+    expect(expired?.status).toBe("failed");
+
+    const claimedReplacement = await claimNextSyncRequest(db);
+    expect(claimedReplacement?.id).toBe(replacement.id);
+    const overlongStartedAt = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString();
+    await db.prepare("UPDATE sync_requests SET started_at = ?, heartbeat_at = ? WHERE id = ?")
+      .bind(overlongStartedAt, new Date().toISOString(), replacement.id).run();
+    expect(await isSyncRequestActive(db, replacement.id, "owner")).toBe(false);
+    const rejected = await signedInternalCall(makeTestEnv(db), "/internal/ingest", "POST", {
+      synced_at: new Date().toISOString(), sync_request_id: replacement.id,
+      gear: [{ gear_uuid: "old", display_name: "old" }],
+    });
+    expect(rejected.status).toBe(409);
+    expect(await db.prepare("SELECT * FROM gear").first()).toBeNull();
+    expect(await heartbeatSyncRequest(db, replacement.id)).toBe(false);
+    expect((await enqueueSyncRequest(db, "owner", "retry")).deduplicated).toBe(false);
+  });
+
+  it("rejects ingest batches for expired sync requests", async () => {
+    const db = createSqliteD1();
+    const env = makeTestEnv(db);
+    const queued = await enqueueSyncRequest(db, "owner", "test");
+    await claimNextSyncRequest(db);
+    const batch = db.batch.bind(db);
+    db.batch = async (statements) => {
+      await db.prepare("UPDATE sync_requests SET status = 'failed' WHERE id = ?").bind(queued.id).run();
+      return batch(statements);
+    };
+
+    const response = await signedInternalCall(env, "/internal/ingest", "POST", {
+      user_id: "owner",
+      synced_at: new Date().toISOString(),
+      sync_request_id: queued.id,
+      daily_metrics: [{ date: "2026-12-18", sleep_score: 42 }],
+      token_version: null,
+      refreshed_tokens_json: "obsolete",
+    });
+    expect(response.status).toBe(409);
+    expect(await db.prepare("SELECT * FROM daily_metrics").first()).toBeNull();
+    expect((await getUserDecryptedGarminTokens(env, "owner"))?.tokens_json).toBeNull();
+    expect(await isSyncRequestActive(db, queued.id, "owner")).toBe(false);
+  });
+
+  it("rejects a scheduled batch wiped immediately before the write transaction", async () => {
+    const db = createSqliteD1();
+    const env = makeTestEnv(db);
+    const invite = await createInviteLink(db, "owner", "Member", "test");
+    const member = await acceptInviteAndCreateUser(db, invite.rawToken, {
+      username: "member", displayName: "Member", password: "member-password",
+    });
+    const userId = member.user_id;
+    await saveUserGarminTokens(env, userId, { isCn: true, rawTokensJson: "before" });
+    const version = (await getUserDecryptedGarminTokens(env, userId))!.token_version;
+    const original = db.batch.bind(db);
+    db.batch = async (statements) => {
+      db.batch = original;
+      await wipeUserGarminData(db, userId);
+      return original(statements);
+    };
+    const synced = new Date().toISOString();
+    const response = await signedInternalCall(env, "/internal/ingest", "POST", {
+      user_id: userId, synced_at: synced, token_version: version, refreshed_tokens_json: "obsolete",
+      activities: [{ activity_id: "old", sport_type: "running", start_time_utc: synced }],
+      daily_metrics: [{ date: "2026-12-19", sleep_score: 90 }],
+      body_measurements: [{ date: "2026-12-19", measured_at_utc: synced, weight_kg: 70 }],
+      gear: [{ gear_uuid: "old", display_name: "old" }],
+    });
+    expect(response.status).toBe(409);
+    const status = await signedInternalCall(env, "/internal/syncer-status", "POST", {
+      user_id: userId, token_version: version, token_status: "error",
+    });
+    expect(status.status).toBe(409);
+    for (const table of ["activities", "daily_metrics", "body_measurements", "gear", "mcp_events_log"]) {
+      expect(await db.prepare(`SELECT * FROM ${table} WHERE user_id = ?`).bind(userId).first()).toBeNull();
+    }
+    expect(await db.prepare("SELECT * FROM users WHERE user_id = ?").bind(userId).first()).toMatchObject({
+      garmin_token_status: "unlinked", garmin_last_sync_at: null, garmin_tokens_enc: null,
+    });
+  });
+
+  it("replaces an active backfill on rebind and rejects subsequent old chunks", async () => {
+    const db = createSqliteD1();
+    const env = makeTestEnv(db);
+    await saveUserGarminTokens(env, "owner", { isCn: true, rawTokensJson: "old" });
+    const old = await enqueueSyncRequest(db, "owner", "portal-bind", 365, "backfill");
+    await claimNextSyncRequest(db);
+    let version = (await getUserDecryptedGarminTokens(env, "owner"))!.token_version;
+    const push = (date: string) => signedInternalCall(env, "/internal/ingest", "POST", {
+      synced_at: new Date().toISOString(), is_backfill: true, sync_request_id: old.id,
+      token_version: version, refreshed_tokens_json: "refreshed", daily_metrics: [{ date }],
+    });
+    for (const date of ["2026-12-17", "2026-12-18"]) {
+      const response = await push(date);
+      expect(response.status).toBe(200);
+      version = (await response.json() as { token_version: string }).token_version;
+      expect(version).toBeTruthy();
+    }
+    await saveUserGarminTokens(env, "owner", { isCn: false, rawTokensJson: "new" });
+    const next = await enqueueSyncRequest(db, "owner", "portal-bind", 365, "backfill");
+    expect(next.deduplicated).toBe(false);
+    expect((await claimNextSyncRequest(db))?.id).toBe(next.id);
+    expect((await push("2026-12-19")).status).toBe(409);
+    expect(await db.prepare("SELECT * FROM daily_metrics WHERE date = '2026-12-19'").first()).toBeNull();
+    expect((await getUserDecryptedGarminTokens(env, "owner"))?.tokens_json).toBe("new");
+    expect(await isSyncRequestActive(db, next.id, "owner")).toBe(true);
+  });
+
+  it("returns only the token version written by each chunk and fences a wipe", async () => {
+    const env = makeTestEnv(createSqliteD1());
+    const push = async (version: string | null, value: string) => {
+      const response = await signedInternalCall(env, "/internal/ingest", "POST", {
+        synced_at: new Date().toISOString(), is_backfill: true,
+        token_version: version, refreshed_tokens_json: value,
+      });
+      return (await response.json() as { token_version?: string }).token_version;
+    };
+    const initial = await push(null, "first");
+    expect(initial).toBeTruthy();
+    const next = await push(initial!, "second");
+    expect(next).toBeTruthy();
+    expect(next).not.toBe(initial);
+    expect(await push(initial!, "stale")).toBeUndefined();
+    expect((await getUserDecryptedGarminTokens(env, "owner"))?.tokens_json).toBe("second");
+    await wipeUserGarminData(env.DB, "owner");
+    expect(await push(next!, "obsolete")).toBeUndefined();
+    expect(await push(null, "fallback")).toBeUndefined();
+    expect((await getUserDecryptedGarminTokens(env, "owner"))?.tokens_json).toBeNull();
+  });
+
+  it("sends the WHATWG host and escaped path for international callbacks", async () => {
+    const urls: string[] = [];
+    await mcpRpc(makeTestEnv(createSqliteD1()), OWNER_AUTH, "events/subscribe", {
+      name: "garmin.workout.completed",
+      delivery: { mode: "webhook", url: "https://faß.example/中文?q=雪#fragment", secret: "whsec_YSB0ZXN0IHNlY3JldA==" },
+    }, async (url, init) => {
+      urls.push(String(url));
+      return Response.json({ challenge: JSON.parse(String(init?.body)).challenge });
+    });
+    expect(urls).toEqual(["https://xn--fa-hia.example/%E4%B8%AD%E6%96%87?q=%E9%9B%AA"]);
+  });
+
+  it("rejects oversized events before reserving their deduplication key", async () => {
+    const env = makeTestEnv(createSqliteD1());
+    await expect(emitMcpEvent(env, "owner", "garmin.workout.completed", "large-event", { text: "x".repeat(270_000) }))
+      .rejects.toThrow(/exceeds 256 KiB/);
+    await expect(emitMcpEvent(env, "owner", "garmin.workout.completed", "large-event", { text: "ok" }))
+      .resolves.toMatchObject({ emitted: true });
+  });
+
+  it("rejects unsupported coach note categories", async () => {
+    const result = await mcpRpc(makeTestEnv(createSqliteD1()), OWNER_AUTH, "tools/call", {
+      name: "save_coach_note",
+      arguments: { category: "admin", title: "Title", content: "Content" },
+    });
+    expect(result.json.result.isError).toBe(true);
+    expect(result.json.result.content[0].text).toContain("supported value");
+  });
+
+  it("conditionally saves refreshed tokens against the version used for sync", async () => {
+    const env = makeTestEnv(createSqliteD1());
+    expect(await saveUserGarminTokens(env, "owner", { isCn: true, rawTokensJson: "initial" }, null)).toBe(true);
+    const initial = await getUserDecryptedGarminTokens(env, "owner");
+    expect(initial?.token_version).toBeTruthy();
+    expect(await saveUserGarminTokens(env, "owner", { isCn: true, rawTokensJson: "refreshed" }, initial!.token_version)).toBe(true);
+    expect(await saveUserGarminTokens(env, "owner", { isCn: true, rawTokensJson: "stale" }, initial!.token_version)).toBe(false);
+    expect((await getUserDecryptedGarminTokens(env, "owner"))?.tokens_json).toBe("refreshed");
+  });
+
+  it("preserves existing daily raw data when an ingest batch has no raw fields", async () => {
+    const db = createSqliteD1();
+    const first = IngestBatchSchema.parse({ synced_at: "2026-12-19T00:00:00Z", daily_metrics: [{ date: "2026-12-18", raw: { sleep: { score: 82 } } }] });
+    const sparse = IngestBatchSchema.parse({ synced_at: "2026-12-19T01:00:00Z", daily_metrics: [{ date: "2026-12-18" }] });
+    await upsertIngestBatch(db, first, "Asia/Shanghai");
+    await upsertIngestBatch(db, sparse, "Asia/Shanghai");
+    const row = await db.prepare("SELECT raw_json FROM daily_metrics WHERE user_id = 'owner' AND date = '2026-12-18'").first<{ raw_json: string }>();
+    expect(JSON.parse(row!.raw_json)).toEqual({ sleep: { score: 82 } });
+  });
+
+  it("applies atomic login attempt limits across account and IP buckets", async () => {
+    const env = makeTestEnv(createSqliteD1());
+    const request = new Request("https://garmin.example.com/login", { headers: { "CF-Connecting-IP": "192.0.2.44" } });
+    const results = await Promise.all(Array.from({ length: 12 }, () => registerLoginAttempt(env, request, "alice")));
+    expect(results.filter(Boolean)).toHaveLength(4);
+    await clearLoginFailures(env, request, "alice");
+    expect(await registerLoginAttempt(env, request, "alice")).toBe(false);
+  });
+
+  it("accepts same-origin Referer when Origin is absent and rejects unverifiable posts", () => {
+    const sameOriginReferer = new Request("https://garmin.example.com/login", {
+      method: "POST",
+      headers: { Referer: "https://garmin.example.com/portal" },
+    });
+    const noOriginOrReferer = new Request("https://garmin.example.com/login", { method: "POST" });
+    expect(isSameOriginPost(sameOriginReferer)).toBe(true);
+    expect(isSameOriginPost(noOriginOrReferer)).toBe(false);
   });
 });

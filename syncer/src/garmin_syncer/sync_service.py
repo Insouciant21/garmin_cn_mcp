@@ -23,9 +23,14 @@ from .models import (
     GearRecord,
     IngestBatch,
 )
-from .worker_client import WorkerClient
+from .worker_client import SyncRequestLeaseLostError, WorkerClient
 
 logger = logging.getLogger(__name__)
+
+
+def _ensure_sync_request_active(lease_lost: threading.Event | None) -> None:
+    if lease_lost is not None and lease_lost.is_set():
+        raise SyncRequestLeaseLostError("Sync request lease is no longer active")
 
 
 class GarminSyncService:
@@ -41,6 +46,7 @@ class GarminSyncService:
         self._backoff_by_user: dict[str, int] = {}
         self._auth_alerted_users: set[str] = set()
         self._stop_requested = False
+        self._sync_token_version: str | None = None
 
     def _local_today(self, tz_name: str) -> date:
         try:
@@ -64,29 +70,33 @@ class GarminSyncService:
         except Exception as exc:  # noqa: BLE001
             logger.warning("Failed to send alert webhook: %s", exc)
 
-    def _build_garmin_client(self, user_id: str) -> tuple[GarminCNClient, str]:
+    def _build_garmin_client(self, user_id: str) -> tuple[GarminCNClient, str, str | None]:
         """Fetch decrypted per-user tokens from Worker (falling back to local file for owner)."""
         tz_name = self.settings.timezone
         is_cn = self.settings.garmin_is_cn
         tokens_json: str | None = None
+        token_version: str | None = None
 
         try:
             info = self.worker.get_user_garmin_tokens(user_id)
             is_cn = bool(info.get("is_cn", True))
             tz_name = str(info.get("timezone") or tz_name)
             tokens_json = info.get("tokens_json")
+            token_version = info.get("token_version")
         except Exception as exc:  # noqa: BLE001
             if user_id != "owner":
                 raise
             logger.debug("Could not fetch DB tokens for owner, using local tokenstore: %s", exc)
 
+        self._sync_token_version = token_version
         if tokens_json:
-            return GarminCNClient(tokens_json=tokens_json, is_cn=is_cn), tz_name
+            return GarminCNClient(tokens_json=tokens_json, is_cn=is_cn, token_version=token_version), tz_name, token_version
 
-        if user_id == "owner":
+        if user_id == "owner" and token_version is None:
             return (
                 GarminCNClient(tokenstore=self.settings.garmin_tokenstore, is_cn=is_cn),
                 tz_name,
+                None,
             )
 
         raise GarminAuthRequiredError(f"User {user_id} has not linked a Garmin account yet.")
@@ -99,8 +109,9 @@ class GarminSyncService:
         is_backfill: bool = False,
         force_slow_metrics: bool = False,
         sync_request_id: str | None = None,
+        lease_lost: threading.Event | None = None,
     ) -> dict[str, Any]:
-        garmin, tz_name = self._build_garmin_client(user_id)
+        garmin, tz_name, _ = self._build_garmin_client(user_id)
         days = lookback_days if lookback_days is not None else self.settings.daily_lookback_days
         today = self._local_today(tz_name)
 
@@ -121,6 +132,7 @@ class GarminSyncService:
 
         activities: list[ActivityRecord] = []
         for s in summaries:
+            _ensure_sync_request_active(lease_lost)
             aid = str(s.get("activityId") or "")
             if not aid:
                 continue
@@ -131,6 +143,7 @@ class GarminSyncService:
 
         daily_metrics: list[DailyMetricRecord] = []
         for offset in range(max(1, days)):
+            _ensure_sync_request_active(lease_lost)
             target = today - timedelta(days=offset)
             daily_metrics.append(
                 garmin.fetch_daily_metrics(
@@ -162,11 +175,13 @@ class GarminSyncService:
             is_backfill=is_backfill,
             sync_request_id=sync_request_id,
             refreshed_tokens_json=garmin.export_tokens_json(),
+            token_version=garmin.token_version,
             activities=activities,
             daily_metrics=daily_metrics,
             body_measurements=body_measurements,
             gear=gear,
         )
+        _ensure_sync_request_active(lease_lost)
         result = self.worker.push_ingest(batch)
         logger.info(
             "[%s] Synced batch: %d new activities, %d daily, %d body, %d gear -> %s",
@@ -179,11 +194,26 @@ class GarminSyncService:
         )
         return result
 
-    def backfill(self, days: int = 365, *, user_id: str = "owner") -> dict[str, int]:
+    def backfill(
+        self,
+        days: int = 365,
+        *,
+        user_id: str = "owner",
+        sync_request_id: str | None = None,
+        lease_lost: threading.Event | None = None,
+    ) -> dict[str, int]:
         """Chunked, resumable, rate-limit-friendly historical backfill for a single user."""
-        garmin, tz_name = self._build_garmin_client(user_id)
+        _ensure_sync_request_active(lease_lost)
+        garmin, tz_name, _ = self._build_garmin_client(user_id)
         today = self._local_today(tz_name)
         start_d = today - timedelta(days=days)
+
+        def push_chunk(batch: IngestBatch) -> None:
+            _ensure_sync_request_active(lease_lost)
+            result = self.worker.push_ingest(batch)
+            if result.get("token_version"):
+                garmin.token_version = result["token_version"]
+                self._sync_token_version = garmin.token_version
 
         known_activities = self.worker.get_known_activity_ids(user_id=user_id, limit=1000)
         known_dates = self.worker.get_known_daily_dates(user_id=user_id, limit=max(400, days + 30))
@@ -211,6 +241,7 @@ class GarminSyncService:
         total_activities_pushed = 0
         act_chunk: list[ActivityRecord] = []
         for idx, s in enumerate(pending_summaries, start=1):
+            _ensure_sync_request_active(lease_lost)
             aid = str(s.get("activityId") or "")
             if not aid:
                 continue
@@ -224,14 +255,17 @@ class GarminSyncService:
             )
             act_chunk.append(garmin.fetch_activity_full(s))
             if len(act_chunk) >= 15 or idx == len(pending_summaries):
-                self.worker.push_ingest(
+                _ensure_sync_request_active(lease_lost)
+                push_chunk(
                     IngestBatch(
                         user_id=user_id,
                         syncer_version=__version__,
                         synced_at=self._utc_now_iso(),
                         token_status="ok",
                         is_backfill=True,
+                        sync_request_id=sync_request_id,
                         refreshed_tokens_json=garmin.export_tokens_json(),
+                        token_version=garmin.token_version,
                         activities=act_chunk,
                     )
                 )
@@ -241,15 +275,18 @@ class GarminSyncService:
 
         body_measurements = garmin.fetch_body_measurements(days=days)
         gear = garmin.fetch_gear()
+        _ensure_sync_request_active(lease_lost)
         if body_measurements or gear:
-            self.worker.push_ingest(
+            push_chunk(
                 IngestBatch(
                     user_id=user_id,
                     syncer_version=__version__,
                     synced_at=self._utc_now_iso(),
                     token_status="ok",
                     is_backfill=True,
+                    sync_request_id=sync_request_id,
                     refreshed_tokens_json=garmin.export_tokens_json(),
+                    token_version=garmin.token_version,
                     body_measurements=body_measurements,
                     gear=gear,
                 )
@@ -265,10 +302,12 @@ class GarminSyncService:
         total_daily_pushed = 0
         daily_chunk: list[DailyMetricRecord] = []
         for idx, offset in enumerate(pending_offsets, start=1):
+            _ensure_sync_request_active(lease_lost)
             target = today - timedelta(days=offset)
             is_fast = offset >= 7
             include_adv = offset == 0 or (offset % 7 == 0)
             while not self._stop_requested:
+                _ensure_sync_request_active(lease_lost)
                 try:
                     rec = garmin.fetch_daily_metrics(
                         target,
@@ -279,20 +318,26 @@ class GarminSyncService:
                     break
                 except GarminRateLimitError as exc:
                     logger.warning("[%s] 429 on %s (%s); sleeping 60s...", user_id, target, exc)
-                    time.sleep(60)
+                    if lease_lost is None:
+                        time.sleep(60)
+                    elif lease_lost.wait(60):
+                        raise SyncRequestLeaseLostError(sync_request_id) from exc
             else:
-                break
+                raise InterruptedError("Backfill stopped before completion")
             daily_chunk.append(rec)
 
             if len(daily_chunk) >= 14 or idx == len(pending_offsets):
-                self.worker.push_ingest(
+                _ensure_sync_request_active(lease_lost)
+                push_chunk(
                     IngestBatch(
                         user_id=user_id,
                         syncer_version=__version__,
                         synced_at=self._utc_now_iso(),
                         token_status="ok",
                         is_backfill=True,
+                        sync_request_id=sync_request_id,
                         refreshed_tokens_json=garmin.export_tokens_json(),
+                        token_version=garmin.token_version,
                         daily_metrics=daily_chunk,
                     )
                 )
@@ -307,6 +352,7 @@ class GarminSyncService:
                 daily_chunk = []
                 time.sleep(0.5)
 
+        _ensure_sync_request_active(lease_lost)
         return {
             "activities_pushed": total_activities_pushed,
             "daily_pushed": total_daily_pushed,
@@ -323,10 +369,57 @@ class GarminSyncService:
         sync_request_id: str | None = None,
     ) -> None:
         backoff = self._backoff_by_user.get(user_id, 60)
+        self._sync_token_version = None
+        heartbeat_stop = threading.Event()
+        lease_lost = threading.Event()
+
+        def cancel_sync(reason: Exception) -> None:
+            logger.warning("[%s] Aborting superseded sync: %s", user_id, reason)
+            self._next_sync_by_user[user_id] = time.monotonic() + self.settings.command_poll_interval_seconds
+
+        def report_failure(status: str, error: Exception) -> bool:
+            try:
+                _ensure_sync_request_active(lease_lost)
+                if sync_request_id:
+                    self.worker.complete_sync_request(sync_request_id, "failed", {"error": str(error)})
+                self.worker.report_status(
+                    status, str(error), user_id=user_id, token_version=self._sync_token_version
+                )
+            except SyncRequestLeaseLostError as conflict:
+                cancel_sync(conflict)
+                return False
+            except Exception as failure:
+                logger.warning("[%s] Could not report sync failure: %s", user_id, failure)
+            return True
+
+        heartbeat_thread: threading.Thread | None = None
+        if sync_request_id:
+            def keep_sync_request_alive() -> None:
+                while not heartbeat_stop.wait(5 * 60):
+                    try:
+                        if not self.worker.heartbeat_sync_request(sync_request_id):
+                            logger.warning("Sync request lease is no longer active: %s", sync_request_id)
+                            lease_lost.set()
+                            return
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("Could not renew sync request lease %s: %s", sync_request_id, exc)
+
+            heartbeat_thread = threading.Thread(
+                target=keep_sync_request_alive,
+                daemon=True,
+                name=f"sync-request-heartbeat-{sync_request_id}",
+            )
+            heartbeat_thread.start()
         try:
             if job_type == "backfill":
-                res = self.backfill(days=lookback_days or 365, user_id=user_id)
+                res = self.backfill(
+                    days=lookback_days or 365,
+                    user_id=user_id,
+                    sync_request_id=sync_request_id,
+                    lease_lost=lease_lost if sync_request_id else None,
+                )
                 if sync_request_id:
+                    _ensure_sync_request_active(lease_lost)
                     self.worker.complete_sync_request(sync_request_id, "completed", res)
             else:
                 self.sync_once(
@@ -334,51 +427,37 @@ class GarminSyncService:
                     lookback_days=lookback_days,
                     is_backfill=False,
                     sync_request_id=sync_request_id,
+                    lease_lost=lease_lost if sync_request_id else None,
                 )
             self._next_sync_by_user[user_id] = time.monotonic() + self.settings.poll_interval_seconds
             self._backoff_by_user[user_id] = 60
             self._auth_alerted_users.discard(user_id)
+        except SyncRequestLeaseLostError as exc:
+            cancel_sync(exc)
         except GarminRateLimitError as exc:
             logger.warning("[%s] Rate limited: %s (backing off %ds)", user_id, exc, backoff)
-            if sync_request_id:
-                try:
-                    self.worker.complete_sync_request(sync_request_id, "failed", {"error": str(exc)})
-                except Exception:  # noqa: BLE001
-                    pass
-            try:
-                self.worker.report_status("rate_limited", str(exc), user_id=user_id)
-            except Exception:  # noqa: BLE001
-                pass
+            if not report_failure("rate_limited", exc):
+                return
             self._next_sync_by_user[user_id] = time.monotonic() + backoff
             self._backoff_by_user[user_id] = min(backoff * 2, self.settings.max_backoff_seconds)
         except GarminAuthRequiredError as exc:
             logger.error("[%s] Garmin auth expired/missing: %s", user_id, exc)
-            if sync_request_id:
-                try:
-                    self.worker.complete_sync_request(sync_request_id, "failed", {"error": str(exc)})
-                except Exception:  # noqa: BLE001
-                    pass
-            try:
-                self.worker.report_status("auth_expired", str(exc), user_id=user_id)
-            except Exception:  # noqa: BLE001
-                pass
+            if not report_failure("auth_expired", exc):
+                return
             if user_id not in self._auth_alerted_users:
                 self._send_alert(f"Garmin Token 过期 ({user_id})", str(exc))
                 self._auth_alerted_users.add(user_id)
             self._next_sync_by_user[user_id] = time.monotonic() + self.settings.max_backoff_seconds
         except Exception as exc:  # noqa: BLE001
             logger.exception("[%s] Unexpected sync error: %s", user_id, exc)
-            if sync_request_id:
-                try:
-                    self.worker.complete_sync_request(sync_request_id, "failed", {"error": str(exc)})
-                except Exception:  # noqa: BLE001
-                    pass
-            try:
-                self.worker.report_status("error", str(exc), user_id=user_id)
-            except Exception:  # noqa: BLE001
-                pass
+            if not report_failure("error", exc):
+                return
             self._next_sync_by_user[user_id] = time.monotonic() + min(backoff, 300)
             self._backoff_by_user[user_id] = min(backoff * 2, self.settings.max_backoff_seconds)
+        finally:
+            if heartbeat_thread:
+                heartbeat_stop.set()
+                heartbeat_thread.join(timeout=2)
 
     def run_daemon(self) -> None:
         """Continuous multi-user daemon loop + internal HMAC-signed Web Garmin Auth/MFA HTTP server."""

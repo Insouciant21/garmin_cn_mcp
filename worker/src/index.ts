@@ -3,6 +3,7 @@ import { handleAuthorizeRequest } from "./auth/authorize";
 import { purgeExpiredSubscriptions } from "./events/mcp-events";
 import { handleInternalRoute } from "./internal/routes";
 import { handleMcpHttpRequest } from "./mcp/handler";
+import { expireSyncRequests } from "./repository";
 import { purgeExpiredSessions, resolveUserByPat } from "./users";
 import { handleWebRoute } from "./web/portal";
 import type { AuthProps, Env } from "./types";
@@ -108,6 +109,7 @@ export default {
       getProvider(env).purgeExpiredData(env),
       purgeExpiredSubscriptions(env.DB),
       purgeExpiredSessions(env.DB),
+      expireSyncRequests(env.DB).run(),
     ]);
   },
 };

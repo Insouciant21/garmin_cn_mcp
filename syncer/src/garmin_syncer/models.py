@@ -131,6 +131,7 @@ class IngestBatch(BaseModel):
     is_backfill: bool = False
     sync_request_id: str | None = None
     refreshed_tokens_json: str | None = None
+    token_version: str | None = None
     activities: list[ActivityRecord] = Field(default_factory=list)
     daily_metrics: list[DailyMetricRecord] = Field(default_factory=list)
     body_measurements: list[BodyMeasurementRecord] = Field(default_factory=list)
