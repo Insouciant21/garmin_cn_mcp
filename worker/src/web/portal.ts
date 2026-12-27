@@ -853,7 +853,7 @@ export async function handleWebRoute(request: Request, env: Env): Promise<Respon
             <div class="gc-card-body">
               <div class="gc-grid-2">
                 <div class="gc-info-panel" style="margin:0">
-                  <div style="font-weight:700;margin-bottom:.4rem">OAuth 2.1（ChatGPT / Dots）</div>
+                  <div style="font-weight:700;margin-bottom:.4rem">OAuth 2.1</div>
                   <div class="gc-copy-box" style="margin:.45rem 0 .65rem">
                     <code>${esc(mcpUrl)}</code>
                     <button class="gc-btn gc-btn-outlined gc-btn-sm" type="button" data-copy-text="${esc(mcpUrl)}">${ICONS.copy}<span>复制</span></button>
@@ -863,12 +863,12 @@ export async function handleWebRoute(request: Request, env: Env): Promise<Respon
 
                 <div class="gc-info-panel" style="margin:0;display:flex;flex-direction:column;justify-content:space-between;gap:.75rem">
                   <div>
-                    <div style="font-weight:700;margin-bottom:.4rem">Bearer PAT（Gemini / 本地客户端）</div>
+                    <div style="font-weight:700;margin-bottom:.4rem">Bearer PAT</div>
                     <p class="gc-small" style="margin:0">状态：${user.pat_prefix ? `<span class="gc-pill gc-pill-ok">已启用</span> <code>${esc(user.pat_prefix)}</code>` : `<span class="gc-pill gc-pill-neutral">未生成</span>`}</p>
                   </div>
                   <form method="POST" action="/portal/pat" style="margin:0">
                     <button class="gc-btn gc-btn-outlined" type="submit" data-loading-text="生成中...">
-                      ${ICONS.key}<span>${user.pat_prefix ? "重置 PAT（旧令牌失效）" : "生成 PAT"}</span>
+                      ${ICONS.key}<span>${user.pat_prefix ? "重置 PAT" : "生成 PAT"}</span>
                     </button>
                   </form>
                 </div>
