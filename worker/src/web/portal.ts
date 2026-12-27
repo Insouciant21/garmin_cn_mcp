@@ -20,6 +20,11 @@ import {
   wipeUserGarminData,
 } from "../users";
 import type { Env } from "../types";
+import {
+  buildDotAgentPromptPresets,
+  DOT_EVENT_GUIDE,
+  serializeJsonForHtmlScript,
+} from "./agent-prompts";
 import { esc, FAVICON_SVG, ICONS, renderAppShell, renderAuthShell, renderGaugeRing } from "./theme";
 
 function redirect(location: string, cookie?: string): Response {
@@ -653,6 +658,10 @@ export async function handleWebRoute(request: Request, env: Env): Promise<Respon
       };
 
       const daily = snapshot.latestDaily;
+      const activeEventSet = new Set(snapshot.activeEventNames);
+      const promptPresets = buildDotAgentPromptPresets(user.timezone || env.TIMEZONE || "Asia/Shanghai");
+      const defaultPromptPreset = promptPresets[0]!;
+      const subscribedGuideCount = DOT_EVENT_GUIDE.filter((item) => activeEventSet.has(item.name)).length;
       const glanceHtml = daily
         ? `
           <div class="gc-section-head">
@@ -885,6 +894,10 @@ export async function handleWebRoute(request: Request, env: Env): Promise<Respon
                       <span class="gc-step-num">2</span>
                       <div class="gc-small" style="color:var(--gc-text-secondary)">跳转授权页后，使用你的网关账号 <code>${esc(user.username)}</code> 和密码批准即可开启数据读取与 Dot 新运动实时推送。</div>
                     </div>
+                    <div class="gc-step">
+                      <span class="gc-step-num">3</span>
+                      <div class="gc-small" style="color:var(--gc-text-secondary)">授权完成后，复制下方 <a href="#dot-prompt">Dot / Agent 事件订阅 Prompt</a> 发送给你的 ChatGPT Dot，告诉它订阅哪些事件以及何时主动通知你。</div>
+                    </div>
                   </div>
                 </div>
 
@@ -901,6 +914,62 @@ export async function handleWebRoute(request: Request, env: Env): Promise<Respon
                   </form>
                 </div>
               </div>
+            </div>
+          </section>
+
+          <section id="dot-prompt" class="gc-card">
+            <div class="gc-card-head">
+              <h2 class="gc-card-title">${ICONS.bell}<span>Dot / Agent 事件订阅与提醒 Prompt</span></h2>
+              <span class="gc-pill ${subscribedGuideCount > 0 ? "gc-pill-ok" : "gc-pill-blue"}">
+                <span class="gc-pill-dot"></span>已订阅 ${subscribedGuideCount} / ${DOT_EVENT_GUIDE.length} 类事件
+              </span>
+            </div>
+            <div class="gc-card-body">
+              <p class="gc-muted">将下方 Prompt 直接复制发给 <strong>ChatGPT Dots</strong> 或其他支持 MCP Events 的 Agent（填入指令或首条对话），它会自动订阅对应事件，并按规则在运动结束、早间就绪或出现过载预警时主动通知你。</p>
+
+              <div class="gc-grid-3">
+                ${DOT_EVENT_GUIDE.map((item) => {
+                  const subscribed = activeEventSet.has(item.name);
+                  return `<div class="gc-event-card">
+                    <div class="gc-event-card-top">
+                      <span class="gc-event-card-title">${esc(item.title)}</span>
+                      <span class="gc-pill ${subscribed ? "gc-pill-ok" : "gc-pill-neutral"}">${subscribed ? "已订阅" : "未订阅"}</span>
+                    </div>
+                    <div><code>${esc(item.name)}</code></div>
+                    <div class="gc-small" style="color:var(--gc-text-secondary)"><strong>触发：</strong>${esc(item.when)}</div>
+                    <div class="gc-small" style="color:var(--gc-text-secondary)"><strong>通知：</strong>${esc(item.whatToNotify)}</div>
+                    <div class="gc-small">${esc(item.filters)}</div>
+                  </div>`;
+                }).join("")}
+              </div>
+
+              <div class="gc-prompt-toolbar">
+                <div class="gc-seg-group" role="group" aria-label="选择 Prompt 场景模板">
+                  ${promptPresets
+                    .map(
+                      (preset, idx) => `<button
+                        class="gc-seg-btn ${idx === 0 ? "active" : ""}"
+                        type="button"
+                        data-prompt-preset="${esc(preset.id)}"
+                        aria-pressed="${idx === 0 ? "true" : "false"}"
+                      >${esc(preset.label)}</button>`,
+                    )
+                    .join("")}
+                </div>
+                <button class="gc-btn gc-btn-primary gc-btn-sm" type="button" data-copy-target="dot-agent-prompt">
+                  ${ICONS.copy}<span>复制 Prompt</span>
+                </button>
+              </div>
+
+              <p id="dot-prompt-summary" class="gc-small" style="margin:0 0 .6rem">${esc(defaultPromptPreset.summary)}</p>
+              <textarea
+                id="dot-agent-prompt"
+                class="gc-prompt-textarea"
+                rows="18"
+                aria-label="可供复制给 ChatGPT Dots 或 Agent 的事件订阅与提醒 Prompt"
+              >${esc(defaultPromptPreset.prompt)}</textarea>
+              <p class="gc-small" style="margin:.55rem 0 0">提示：复制前可直接在框内微调你的免打扰时段、关注运动类型（如仅跑步/网球）或当前比赛目标。</p>
+              <script id="dot-prompt-presets" type="application/json">${serializeJsonForHtmlScript(promptPresets)}</script>
             </div>
           </section>
 

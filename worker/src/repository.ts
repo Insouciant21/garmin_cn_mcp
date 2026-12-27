@@ -1322,36 +1322,48 @@ export interface PortalSnapshot {
     avg_hr: number | null;
     calories: number | null;
   }>;
+  activeEventNames: string[];
 }
 
 export async function getPortalSnapshot(db: D1Database, userId: string): Promise<PortalSnapshot> {
-  const latestDaily = await db
-    .prepare(
-      `SELECT date, sleep_score, sleep_seconds, body_battery_high, body_battery_low,
-              hrv_last_night_ms, hrv_status, resting_hr, steps, step_goal, stress_avg,
-              training_readiness_score, training_status_phrase
-       FROM daily_metrics
-       WHERE user_id = ?
-       ORDER BY date DESC
-       LIMIT 1`,
-    )
-    .bind(userId)
-    .first<PortalSnapshot["latestDaily"]>();
-
-  const recentRes = await db
-    .prepare(
-      `SELECT activity_id, activity_name, sport_type, start_time_local, start_time_utc,
-              distance_m, duration_s, avg_hr, calories
-       FROM activities
-       WHERE user_id = ?
-       ORDER BY start_time_utc DESC
-       LIMIT 4`,
-    )
-    .bind(userId)
-    .all<PortalSnapshot["recentActivities"][number]>();
+  const nowIso = new Date().toISOString();
+  const [latestDaily, recentRes, activeSubsRes] = await Promise.all([
+    db
+      .prepare(
+        `SELECT date, sleep_score, sleep_seconds, body_battery_high, body_battery_low,
+                hrv_last_night_ms, hrv_status, resting_hr, steps, step_goal, stress_avg,
+                training_readiness_score, training_status_phrase
+         FROM daily_metrics
+         WHERE user_id = ?
+         ORDER BY date DESC
+         LIMIT 1`,
+      )
+      .bind(userId)
+      .first<PortalSnapshot["latestDaily"]>(),
+    db
+      .prepare(
+        `SELECT activity_id, activity_name, sport_type, start_time_local, start_time_utc,
+                distance_m, duration_s, avg_hr, calories
+         FROM activities
+         WHERE user_id = ?
+         ORDER BY start_time_utc DESC
+         LIMIT 4`,
+      )
+      .bind(userId)
+      .all<PortalSnapshot["recentActivities"][number]>(),
+    db
+      .prepare(
+        `SELECT DISTINCT event_name
+         FROM mcp_event_subscriptions
+         WHERE user_id = ? AND status = 'active' AND (expires_at IS NULL OR expires_at > ?)`,
+      )
+      .bind(userId, nowIso)
+      .all<{ event_name: string }>(),
+  ]);
 
   return {
     latestDaily: latestDaily ?? null,
     recentActivities: recentRes.results ?? [],
+    activeEventNames: (activeSubsRes.results ?? []).map((row) => row.event_name),
   };
 }

@@ -44,6 +44,7 @@ export const ICONS = {
   key: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>`,
   lock: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>`,
   check: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`,
+  bell: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>`,
 };
 
 /**
@@ -803,6 +804,87 @@ code {
   margin-top: 0.1rem;
 }
 
+/* Dot / Agent Prompt Builder */
+.gc-event-card {
+  background: var(--gc-surface-subtle);
+  border: 1px solid var(--gc-border);
+  border-radius: var(--gc-radius-sm);
+  padding: 0.85rem 0.95rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+.gc-event-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.gc-event-card-title {
+  font-weight: 700;
+  font-size: 0.92rem;
+  color: var(--gc-text);
+}
+.gc-prompt-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  margin-top: 1.1rem;
+  margin-bottom: 0.65rem;
+}
+.gc-seg-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+.gc-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  height: 32px;
+  padding: 0 0.8rem;
+  font-family: inherit;
+  font-size: 0.82rem;
+  font-weight: 600;
+  border-radius: 999px;
+  border: 1px solid var(--gc-border-strong);
+  background: var(--gc-surface);
+  color: var(--gc-text-secondary);
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.gc-seg-btn:hover {
+  border-color: var(--gc-blue);
+  color: var(--gc-blue);
+}
+.gc-seg-btn.active {
+  background: var(--gc-blue);
+  border-color: var(--gc-blue);
+  color: #FFFFFF;
+}
+.gc-prompt-textarea {
+  width: 100%;
+  min-height: 340px;
+  padding: 0.95rem 1.05rem;
+  font-family: var(--gc-font);
+  font-size: 0.9rem;
+  line-height: 1.65;
+  color: var(--gc-text);
+  background: var(--gc-surface-subtle);
+  border: 1px solid var(--gc-border-strong);
+  border-radius: var(--gc-radius-sm);
+  outline: none;
+  resize: vertical;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.gc-prompt-textarea:focus {
+  border-color: var(--gc-blue);
+  box-shadow: 0 0 0 3px var(--gc-blue-soft);
+  background: var(--gc-surface);
+}
+
 /* Mobile Backdrop & Responsive */
 .gc-backdrop {
   display: none;
@@ -888,15 +970,74 @@ const UI_ENHANCE_SCRIPT = `<script>
       if (bd2) bd2.classList.remove('open');
     }
 
-    var copyBtn = e.target.closest('[data-copy-text]');
+    var presetBtn = e.target.closest('[data-prompt-preset]');
+    if (presetBtn) {
+      var presetId = presetBtn.getAttribute('data-prompt-preset');
+      var dataEl = document.getElementById('dot-prompt-presets');
+      var area = document.getElementById('dot-agent-prompt');
+      var summaryEl = document.getElementById('dot-prompt-summary');
+      if (dataEl && area && presetId) {
+        try {
+          var presets = JSON.parse(dataEl.textContent || '[]');
+          var matched = presets.find(function(item){ return item.id === presetId; });
+          if (matched) {
+            area.value = matched.prompt;
+            if (summaryEl) summaryEl.textContent = matched.summary || '';
+            document.querySelectorAll('[data-prompt-preset]').forEach(function(btn){
+              var active = btn.getAttribute('data-prompt-preset') === presetId;
+              btn.classList.toggle('active', active);
+              btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+            });
+          }
+        } catch (err) {}
+      }
+      return;
+    }
+
+    var copyBtn = e.target.closest('[data-copy-text], [data-copy-target]');
     if (copyBtn) {
-      var txt = copyBtn.getAttribute('data-copy-text') || '';
-      if (navigator.clipboard && txt) {
-        navigator.clipboard.writeText(txt).then(function(){
-          var orig = copyBtn.innerHTML;
-          copyBtn.textContent = '已复制';
-          setTimeout(function(){ copyBtn.innerHTML = orig; }, 1600);
-        }).catch(function(){});
+      var txt = '';
+      var targetId = copyBtn.getAttribute('data-copy-target');
+      if (targetId) {
+        var targetEl = document.getElementById(targetId);
+        if (targetEl) {
+          txt = 'value' in targetEl ? String(targetEl.value || '') : String(targetEl.textContent || '');
+        }
+      } else {
+        txt = copyBtn.getAttribute('data-copy-text') || '';
+      }
+      if (!txt) return;
+
+      var markCopied = function(){
+        if (!copyBtn.dataset.origHtml) {
+          copyBtn.dataset.origHtml = copyBtn.innerHTML;
+        }
+        if (copyBtn._copyTimer) clearTimeout(copyBtn._copyTimer);
+        copyBtn.textContent = '已复制';
+        copyBtn._copyTimer = setTimeout(function(){
+          if (copyBtn.dataset.origHtml) copyBtn.innerHTML = copyBtn.dataset.origHtml;
+        }, 1600);
+      };
+
+      var fallbackCopy = function(){
+        try {
+          var tmp = document.createElement('textarea');
+          tmp.value = txt;
+          tmp.setAttribute('readonly', '');
+          tmp.style.position = 'fixed';
+          tmp.style.opacity = '0';
+          document.body.appendChild(tmp);
+          tmp.select();
+          var ok = document.execCommand('copy');
+          document.body.removeChild(tmp);
+          if (ok) markCopied();
+        } catch (err) {}
+      };
+
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(txt).then(markCopied).catch(fallbackCopy);
+      } else {
+        fallbackCopy();
       }
     }
   });
@@ -966,6 +1107,9 @@ ${renderHead(title)}
         </a>
         <a class="gc-nav-item" href="/portal#ai-connect">
           ${ICONS.sparkles}<span>接入 AI / MCP</span>
+        </a>
+        <a class="gc-nav-item" href="/portal#dot-prompt">
+          ${ICONS.bell}<span>Dot 指令模板</span>
         </a>
         <a class="gc-nav-item" href="/portal#privacy">
           ${ICONS.shield}<span>数据与隐私</span>
