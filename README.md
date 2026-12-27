@@ -42,7 +42,8 @@ garmin_cn_mcp/
     │   └── 0005_sync_request_heartbeat.sql
     ├── src/
     ├── tests/
-    ├── wrangler.jsonc
+    ├── cloudflare.config.ts
+    ├── vite.config.ts
     └── .dev.vars.example
 ```
 
@@ -56,11 +57,12 @@ garmin_cn_mcp/
 cd worker
 npm install
 
-npx wrangler d1 create garmin-cn-mcp
-npx wrangler kv namespace create OAUTH_KV
+npx cf auth login
+npx cf d1 create --name garmin-cn-mcp
+npx cf kv namespaces create --title OAUTH_KV
 ```
 
-将返回的 `database_id` 和 KV `id` 填入 `worker/wrangler.jsonc`，并配置自定义域名路由（如 `garmin.example.com`）与 `vars.SYNC_AUTH_URL`（如 `https://garmin-auth.example.com`）。
+将返回的 `database_id` 和 KV `id` 填入 `worker/cloudflare.config.ts`（并同步更新 `worker/package.json` 中的 D1 迁移脚本数据库 ID），同时配置自定义域名 `domains`（如 `garmin.example.com`）与 `env.SYNC_AUTH_URL`（如 `https://garmin-auth.example.com`）。
 
 ### 2. 初始化远端 D1 表结构
 
@@ -72,20 +74,22 @@ npm run db:migrate:remote
 
 ```bash
 # 1) 管理员 (owner) 登录密码
-npx wrangler secret put OWNER_PASSWORD
+npx cf workers secrets update OWNER_PASSWORD --worker garmin-cn-mcp --text "<OWNER_PASSWORD>"
 
 # 2) OAuth Cookie 签名密钥（至少 32 字符随机串，如 `openssl rand -hex 32`）
-npx wrangler secret put COOKIE_ENCRYPTION_KEY
+npx cf workers secrets update COOKIE_ENCRYPTION_KEY --worker garmin-cn-mcp --text "<COOKIE_ENCRYPTION_KEY>"
 
 # 3) 与 syncer 共享的 HMAC-SHA256 签名密钥（`openssl rand -hex 32`）
-npx wrangler secret put INGEST_SECRET
+npx cf workers secrets update INGEST_SECRET --worker garmin-cn-mcp --text "<INGEST_SECRET>"
 
 # 4) 静态加密各用户 Garmin Token 的 AES-256-GCM 主密钥（`openssl rand -base64 32`）
-npx wrangler secret put TOKEN_ENCRYPTION_KEY
+npx cf workers secrets update TOKEN_ENCRYPTION_KEY --worker garmin-cn-mcp --text "<TOKEN_ENCRYPTION_KEY>"
 
 # 5) 可选：owner 静态 Bearer PAT Token
-npx wrangler secret put PAT_TOKEN
+npx cf workers secrets update PAT_TOKEN --worker garmin-cn-mcp --text "<PAT_TOKEN>"
 ```
+
+（也可在首次部署时通过 `npx cf deploy --secrets-file <PATH>` 批量上传。）
 
 ### 4. 部署并检查健康状态
 

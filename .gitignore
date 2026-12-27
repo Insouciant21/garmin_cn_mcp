@@ -9,7 +9,9 @@ dist/
 # Node / Cloudflare Workers
 node_modules/
 .wrangler/
-.dev.vars
+.cloudflare/
+.dev.vars*
+!.dev.vars.example
 
 # Secrets & local Garmin tokens
 .env

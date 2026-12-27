@@ -1,5 +1,5 @@
-# Copy to .dev.vars for `wrangler dev` local testing
-# Production secrets must be uploaded via `npx wrangler secret put <NAME>`
+# Copy to .dev.vars for `cf dev` local testing
+# Production secrets must be uploaded via `npx cf workers secrets update <NAME> --worker garmin-cn-mcp` or `cf deploy --secrets-file <PATH>`
 
 # Single-owner passcode shown on the /authorize OAuth consent page
 OWNER_PASSWORD=replace-with-strong-passcode

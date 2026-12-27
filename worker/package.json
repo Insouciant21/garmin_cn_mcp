@@ -4,21 +4,25 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
+    "dev": "cf dev",
+    "build": "cf build",
+    "deploy": "cf deploy",
+    "cf-typegen": "cf workers types",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "db:migrate:local": "wrangler d1 migrations apply garmin-cn-mcp --local",
-    "db:migrate:remote": "wrangler d1 migrations apply garmin-cn-mcp --remote"
+    "db:migrate:local": "cf d1 migrations apply b2dd1cbb-228f-4694-8f23-107c0bfeb5e1 --dir ./migrations --local",
+    "db:migrate:remote": "cf d1 migrations apply b2dd1cbb-228f-4694-8f23-107c0bfeb5e1 --dir ./migrations"
   },
   "dependencies": {
     "@cloudflare/workers-oauth-provider": "^1.4.2",
     "zod": "^3.24.2"
   },
   "devDependencies": {
+    "@cloudflare/vite-plugin": "^2.2.3",
     "@cloudflare/workers-types": "^4.20260701.0",
+    "cf": "^1.4.0",
     "typescript": "^5.8.2",
-    "vitest": "^3.1.1",
-    "wrangler": "^4.172.1"
+    "vite": "^8.4.6",
+    "vitest": "^5.1.2"
   }
 }

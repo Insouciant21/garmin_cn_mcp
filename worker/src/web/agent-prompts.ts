@@ -3,7 +3,6 @@ import { MCP_EVENTS_CATALOG } from "../events/mcp-events";
 export interface DotPromptPreset {
   id: "full" | "workout_alerts" | "alerts_only";
   label: string;
-  summary: string;
   events: string[];
   prompt: string;
 }
@@ -11,33 +10,12 @@ export interface DotPromptPreset {
 export interface EventDisplayInfo {
   name: string;
   title: string;
-  when: string;
-  whatToNotify: string;
-  filters: string;
 }
 
 export const DOT_EVENT_GUIDE: EventDisplayInfo[] = [
-  {
-    name: "garmin.workout.completed",
-    title: "运动完成复盘",
-    when: "每次新运动同步入库后触发",
-    whatToNotify: "自动分析分段、心率飘移、训练负荷并给出恢复与下次训练建议",
-    filters: "可选过滤：sport_type、parent_sport_type、min_duration_min",
-  },
-  {
-    name: "garmin.daily_readiness.ready",
-    title: "晨间状态早报",
-    when: "每天早晨睡眠与 HRV 同步完成后触发（每日 1 次）",
-    whatToNotify: "结合睡眠、HRV、静息心率与 ACWR 给出绿/黄/红灯训练建议",
-    filters: "无过滤参数（默认每日 1 次）",
-  },
-  {
-    name: "garmin.training_alert.triggered",
-    title: "训练与恢复预警",
-    when: "检测到连续 3 天 HRV 偏低、ACWR > 1.5、静息心率骤升或装备里程 ≥90%",
-    whatToNotify: "第一时间提醒过载/疲劳/伤病或换鞋风险，并给出减量恢复方案",
-    filters: "可选过滤：alert_type、severity (warning / high)",
-  },
+  { name: "garmin.workout.completed", title: "运动完成" },
+  { name: "garmin.daily_readiness.ready", title: "晨间就绪" },
+  { name: "garmin.training_alert.triggered", title: "异常预警" },
 ];
 
 // Keep display guide strictly aligned with MCP_EVENTS_CATALOG names.
@@ -54,8 +32,7 @@ export function buildDotAgentPromptPresets(timezone = "Asia/Shanghai"): DotPromp
   return [
     {
       id: "full",
-      label: "全能教练（推荐）",
-      summary: "订阅全部 3 类事件：运动后自动复盘 + 每日晨间状态简报 + 异常风险即时预警",
+      label: "全能教练",
       events: [
         "garmin.workout.completed",
         "garmin.daily_readiness.ready",
@@ -96,7 +73,6 @@ export function buildDotAgentPromptPresets(timezone = "Asia/Shanghai"): DotPromp
     {
       id: "workout_alerts",
       label: "运动复盘 + 预警",
-      summary: "不发每日早报；仅在完成 ≥15 分钟训练或出现过载/恢复异常时主动通知",
       events: [
         "garmin.workout.completed",
         "garmin.training_alert.triggered",
@@ -126,8 +102,7 @@ export function buildDotAgentPromptPresets(timezone = "Asia/Shanghai"): DotPromp
     },
     {
       id: "alerts_only",
-      label: "极简免打扰（仅预警）",
-      summary: "日常完全安静；仅在 HRV 连续下滑、ACWR 过载、静息心率骤升或装备到期时提醒",
+      label: "仅预警",
       events: ["garmin.training_alert.triggered"],
       prompt: [
         `你是我的 Garmin 运动健康助手，已接入 Garmin Connect MCP 服务（garmin-cn-mcp）。我的本地时区是 ${tz}，请用简洁中文沟通。`,
