@@ -1,6 +1,6 @@
 import { MCP_EVENTS_CATALOG } from "../events/mcp-events";
 
-export interface DotPromptPreset {
+export interface AgentPromptPreset {
   id: "full" | "workout_alerts" | "alerts_only";
   label: string;
   events: string[];
@@ -12,7 +12,7 @@ export interface EventDisplayInfo {
   title: string;
 }
 
-export const DOT_EVENT_GUIDE: EventDisplayInfo[] = [
+export const AGENT_EVENT_GUIDE: EventDisplayInfo[] = [
   { name: "garmin.workout.completed", title: "运动完成" },
   { name: "garmin.daily_readiness.ready", title: "晨间就绪" },
   { name: "garmin.training_alert.triggered", title: "异常预警" },
@@ -20,13 +20,13 @@ export const DOT_EVENT_GUIDE: EventDisplayInfo[] = [
 
 // Keep display guide strictly aligned with MCP_EVENTS_CATALOG names.
 const CATALOG_NAMES = new Set(MCP_EVENTS_CATALOG.map((event) => event.name));
-for (const item of DOT_EVENT_GUIDE) {
+for (const item of AGENT_EVENT_GUIDE) {
   if (!CATALOG_NAMES.has(item.name)) {
-    throw new Error(`DOT_EVENT_GUIDE references unknown MCP event: ${item.name}`);
+    throw new Error(`AGENT_EVENT_GUIDE references unknown MCP event: ${item.name}`);
   }
 }
 
-export function buildDotAgentPromptPresets(timezone = "Asia/Shanghai"): DotPromptPreset[] {
+export function buildAgentPromptPresets(timezone = "Asia/Shanghai"): AgentPromptPreset[] {
   const tz = timezone.trim() || "Asia/Shanghai";
 
   return [

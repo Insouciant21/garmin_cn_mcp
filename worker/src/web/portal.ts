@@ -21,8 +21,8 @@ import {
 } from "../users";
 import type { Env } from "../types";
 import {
-  buildDotAgentPromptPresets,
-  DOT_EVENT_GUIDE,
+  AGENT_EVENT_GUIDE,
+  buildAgentPromptPresets,
   serializeJsonForHtmlScript,
 } from "./agent-prompts";
 import { esc, FAVICON_SVG, ICONS, renderAppShell, renderAuthShell, renderGaugeRing } from "./theme";
@@ -433,7 +433,7 @@ export async function handleWebRoute(request: Request, env: Env): Promise<Respon
               <div class="gc-kpi-value">${esc(totalActivities)}</div>
             </div>
             <div class="gc-kpi-cell">
-              <div class="gc-kpi-label">活跃 Dot 订阅</div>
+              <div class="gc-kpi-label">活跃事件订阅</div>
               <div class="gc-kpi-value" style="color:var(--gc-blue)">${esc(totalSubs)}</div>
             </div>
           </div>
@@ -471,7 +471,7 @@ export async function handleWebRoute(request: Request, env: Env): Promise<Respon
             <div class="gc-table-wrap">
               <table class="gc-table">
                 <thead>
-                  <tr><th>成员</th><th>区域</th><th>Garmin 状态</th><th>已同步数据</th><th>Dot 订阅</th><th>状态</th><th>操作</th></tr>
+                  <tr><th>成员</th><th>区域</th><th>Garmin 状态</th><th>已同步数据</th><th>事件订阅</th><th>状态</th><th>操作</th></tr>
                 </thead>
                 <tbody>${usersRows}</tbody>
               </table>
@@ -639,9 +639,9 @@ export async function handleWebRoute(request: Request, env: Env): Promise<Respon
 
       const daily = snapshot.latestDaily;
       const activeEventSet = new Set(snapshot.activeEventNames);
-      const promptPresets = buildDotAgentPromptPresets(user.timezone || env.TIMEZONE || "Asia/Shanghai");
+      const promptPresets = buildAgentPromptPresets(user.timezone || env.TIMEZONE || "Asia/Shanghai");
       const defaultPromptPreset = promptPresets[0]!;
-      const subscribedGuideCount = DOT_EVENT_GUIDE.filter((item) => activeEventSet.has(item.name)).length;
+      const subscribedGuideCount = AGENT_EVENT_GUIDE.filter((item) => activeEventSet.has(item.name)).length;
       const glanceHtml = daily
         ? `
           <div class="gc-section-head">
@@ -807,7 +807,7 @@ export async function handleWebRoute(request: Request, env: Env): Promise<Respon
               <div class="gc-kpi-value">${esc(dbStats.active_coach_notes ?? 0)}<span class="gc-metric-unit">条</span></div>
             </div>
             <div class="gc-kpi-cell">
-              <div class="gc-kpi-label">活跃 Dot 订阅</div>
+              <div class="gc-kpi-label">活跃事件订阅</div>
               <div class="gc-kpi-value" style="color:var(--gc-blue)">${esc(dbStats.active_event_subscriptions ?? 0)}<span class="gc-metric-unit">个</span></div>
               ${latestReq ? `<div class="gc-kpi-sub">${esc(latestReq.job_type)} · ${esc(latestReq.status)}</div>` : ""}
             </div>
@@ -858,7 +858,7 @@ export async function handleWebRoute(request: Request, env: Env): Promise<Respon
                     <code>${esc(mcpUrl)}</code>
                     <button class="gc-btn gc-btn-outlined gc-btn-sm" type="button" data-copy-text="${esc(mcpUrl)}">${ICONS.copy}<span>复制</span></button>
                   </div>
-                  <div class="gc-small" style="color:var(--gc-text-secondary)">连接器认证选 <strong>OAuth</strong>，用账号 <code>${esc(user.username)}</code> 授权；随后复制下方 <a href="#dot-prompt">Dot Prompt</a>。</div>
+                  <div class="gc-small" style="color:var(--gc-text-secondary)">连接器认证选 <strong>OAuth</strong>，用账号 <code>${esc(user.username)}</code> 授权；随后复制下方 <a href="#agent-prompt">Agent Prompt</a>。</div>
                 </div>
 
                 <div class="gc-info-panel" style="margin:0;display:flex;flex-direction:column;justify-content:space-between;gap:.75rem">
@@ -876,16 +876,16 @@ export async function handleWebRoute(request: Request, env: Env): Promise<Respon
             </div>
           </section>
 
-          <section id="dot-prompt" class="gc-card">
+          <section id="agent-prompt" class="gc-card">
             <div class="gc-card-head">
-              <h2 class="gc-card-title">${ICONS.bell}<span>Dot / Agent 订阅 Prompt</span></h2>
+              <h2 class="gc-card-title">${ICONS.bell}<span>Agent 事件订阅 Prompt</span></h2>
               <span class="gc-pill ${subscribedGuideCount > 0 ? "gc-pill-ok" : "gc-pill-blue"}">
-                <span class="gc-pill-dot"></span>已订阅 ${subscribedGuideCount} / ${DOT_EVENT_GUIDE.length} 类事件
+                <span class="gc-pill-dot"></span>已订阅 ${subscribedGuideCount} / ${AGENT_EVENT_GUIDE.length} 类事件
               </span>
             </div>
             <div class="gc-card-body">
               <div class="gc-grid-3">
-                ${DOT_EVENT_GUIDE.map((item) => {
+                ${AGENT_EVENT_GUIDE.map((item) => {
                   const subscribed = activeEventSet.has(item.name);
                   return `<div class="gc-event-card">
                     <div class="gc-event-card-top">
@@ -910,18 +910,18 @@ export async function handleWebRoute(request: Request, env: Env): Promise<Respon
                     )
                     .join("")}
                 </div>
-                <button class="gc-btn gc-btn-primary gc-btn-sm" type="button" data-copy-target="dot-agent-prompt">
+                <button class="gc-btn gc-btn-primary gc-btn-sm" type="button" data-copy-target="agent-event-prompt">
                   ${ICONS.copy}<span>复制 Prompt</span>
                 </button>
               </div>
 
               <textarea
-                id="dot-agent-prompt"
+                id="agent-event-prompt"
                 class="gc-prompt-textarea"
                 rows="18"
-                aria-label="Dot / Agent 订阅 Prompt"
+                aria-label="Agent 事件订阅 Prompt"
               >${esc(defaultPromptPreset.prompt)}</textarea>
-              <script id="dot-prompt-presets" type="application/json">${serializeJsonForHtmlScript(promptPresets)}</script>
+              <script id="agent-prompt-presets" type="application/json">${serializeJsonForHtmlScript(promptPresets)}</script>
             </div>
           </section>
 

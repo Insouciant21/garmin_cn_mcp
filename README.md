@@ -1,13 +1,13 @@
 # Garmin Connect MCP Gateway (Cloudflare Workers + Multi-User Syncer)
 
-面向 **Garmin 中国区 (`garmin.cn`) 与国际版 (`garmin.com`)** 的私有亲友共享远程 **MCP (Model Context Protocol)** 服务，支持 **ChatGPT**、**ChatGPT Dots 实时事件推送**与 **Google Gemini / Antigravity**。
+面向 **Garmin 中国区 (`garmin.cn`) 与国际版 (`garmin.com`)** 的私有亲友共享远程 **MCP (Model Context Protocol)** 服务，支持 **ChatGPT**、**Google Gemini / Antigravity** 及任意兼容 **MCP Events** 实时推送的 Agent。
 
 ## 核心架构
 
 - **`worker/`（Cloudflare Workers + D1 + KV）**：公网边缘多租户 MCP 网关与 Web 控制台
   - **MCP Streamable HTTP (`2026-07-28`)** 无状态传输，向下兼容 `2025-11-25` / `2025-06-18`
   - **OAuth 2.1**（基于 `@cloudflare/workers-oauth-provider`：RFC 9728 / RFC 8414 / PKCE S256 / RFC 8707 / RFC 7591 DCR）+ 个人专属 PAT Bearer Token
-  - **MCP Events (`2026-07-28`)**：面向 **ChatGPT Dots** 的 `events/list`、`events/subscribe`、`events/unsubscribe` 与 Standard Webhooks HMAC-SHA256 签名推送，严格按 `user_id` 隔离
+  - **MCP Events (`2026-07-28`)**：面向支持 MCP Events 的 Agent（如 ChatGPT Dots 等）的 `events/list`、`events/subscribe`、`events/unsubscribe` 与 Standard Webhooks HMAC-SHA256 签名推送，严格按 `user_id` 隔离
   - **全运动类型建模 + AI 教练长期记忆（`coach_memory`）**：支持跑步、骑行、游泳、力量训练（含动作组数/次数/重量）、网球/球类、徒步等全部 Garmin 运动类型
   - **Garmin Connect Web 风格管理与个人门户**：
     - `/admin`：管理员专属后台（一次性邀请链接生成与撤销、成员状态管理、全局同步概览）
@@ -121,7 +121,7 @@ ssh <user>@<your-syncer-host> "cd /opt/garmin-cn-syncer && docker compose up -d 
 
 1. **管理员发邀请**：登录 `https://garmin.example.com/admin`（账号 `owner`），生成一次性专属邀请链接发给亲友。
 2. **亲友自助绑定 Garmin**：打开邀请链接注册个人账号后，在 `https://garmin.example.com/portal` 选择 `garmin.cn` 或 `garmin.com` 完成登录（支持两步验证 MFA），系统会自动在后台回填近 365 天数据。
-3. **接入 ChatGPT & ChatGPT Dots**：添加自定义远程 MCP 连接器，URL 填写 `https://garmin.example.com/mcp`，认证选择 **OAuth**，使用个人网关账号批准授权即可启用工具调用与 Dot 实时事件推送（`garmin.workout.completed`、`garmin.daily_readiness.ready`、`garmin.training_alert.triggered`）。
+3. **接入支持 OAuth 的 MCP 客户端 / Agent**：添加自定义远程 MCP 连接器，URL 填写 `https://garmin.example.com/mcp`，认证选择 **OAuth**，使用个人网关账号批准授权即可启用工具调用与 MCP Events 实时推送（`garmin.workout.completed`、`garmin.daily_readiness.ready`、`garmin.training_alert.triggered`），并在 `/portal#agent-prompt` 一键复制事件订阅 Prompt。
 4. **接入 Gemini / Antigravity / 其他 MCP 客户端**：可在 `/portal` 生成个人专属 PAT Token，通过 `Authorization: Bearer <PAT>` 访问同一 MCP 端点。
 
 ---
