@@ -18,10 +18,13 @@ import { handleMcpHttpRequest } from "../src/mcp/handler";
 import { claimNextSyncRequest, enqueueSyncRequest, heartbeatSyncRequest, IngestBatchSchema, isSyncRequestActive, upsertIngestBatch } from "../src/repository";
 import { registerLoginAttempt, clearLoginFailures } from "../src/auth/login-rate-limit";
 import { isSameOriginPost } from "../src/web/security";
+import { buildDotAgentPromptPresets, serializeJsonForHtmlScript } from "../src/web/agent-prompts";
+import { handleWebRoute } from "../src/web/portal";
 import {
   acceptInviteAndCreateUser,
   authenticateUser,
   createInviteLink,
+  createWebSession,
   getUserDecryptedGarminTokens,
   resolveUserByPat,
   rotateUserPat,
@@ -642,5 +645,83 @@ describe("Multi-tenant Family & Friends isolation (invites, encrypted tokens, MC
     const noOriginOrReferer = new Request("https://garmin.example.com/login", { method: "POST" });
     expect(isSameOriginPost(sameOriginReferer)).toBe(true);
     expect(isSameOriginPost(noOriginOrReferer)).toBe(false);
+  });
+
+  it("builds Dot event subscription prompts covering events, tools, and safe JSON escaping", () => {
+    const presets = buildDotAgentPromptPresets("Asia/Tokyo");
+    expect(presets.map((p) => p.id)).toEqual(["full", "workout_alerts", "alerts_only"]);
+
+    const full = presets[0]!;
+    expect(full.prompt).toContain("Asia/Tokyo");
+    expect(full.prompt).toContain("events/subscribe");
+    expect(full.prompt).toContain("garmin.workout.completed");
+    expect(full.prompt).toContain("garmin.daily_readiness.ready");
+    expect(full.prompt).toContain("garmin.training_alert.triggered");
+    expect(full.prompt).toContain("get_activity_detail");
+    expect(full.prompt).toContain("get_daily_readiness");
+    expect(full.prompt).toContain("save_coach_note");
+
+    const workoutAlerts = presets[1]!;
+    expect(workoutAlerts.events).toEqual([
+      "garmin.workout.completed",
+      "garmin.training_alert.triggered",
+    ]);
+    expect(workoutAlerts.prompt).toContain("min_duration_min");
+
+    const escaped = serializeJsonForHtmlScript({ text: "</script>&<>" });
+    expect(escaped).not.toContain("</script>");
+    expect(JSON.parse(escaped)).toEqual({ text: "</script>&<>" });
+  });
+
+  it("renders copyable Dot prompt and per-user subscription state on /portal", async () => {
+    const db = createSqliteD1();
+    const env = makeTestEnv(db);
+    const invite = await createInviteLink(db, "owner", "Alice", "Runner");
+    const alice = await acceptInviteAndCreateUser(db, invite.rawToken, {
+      username: "alice",
+      displayName: "Alice",
+      password: "alice-password-123",
+      timezone: "America/Los_Angeles",
+    });
+
+    const whSecret = `whsec_${toBase64(new TextEncoder().encode("0123456789abcdef0123456789abcdef"))}`;
+    await mcpRpc(
+      env,
+      OWNER_AUTH,
+      "events/subscribe",
+      {
+        name: "garmin.workout.completed",
+        arguments: {},
+        delivery: { mode: "webhook", url: "https://connectors.api.openai.com/owner", secret: whSecret },
+      },
+      async (_url, init) => Response.json({ challenge: JSON.parse(String(init?.body)).challenge }),
+    );
+
+    const ownerSession = await createWebSession(db, "owner", true);
+    const ownerCookie = ownerSession.cookieHeader.split(";")[0]!;
+    const ownerResp = await handleWebRoute(
+      new Request("https://garmin.example.com/portal", { headers: { Cookie: ownerCookie } }),
+      env,
+    );
+    expect(ownerResp?.status).toBe(200);
+    const ownerHtml = await ownerResp!.text();
+    expect(ownerHtml).toContain('id="dot-prompt"');
+    expect(ownerHtml).toContain('id="dot-agent-prompt"');
+    expect(ownerHtml).toContain('data-copy-target="dot-agent-prompt"');
+    expect(ownerHtml).toContain("garmin.workout.completed");
+    expect(ownerHtml).toContain("garmin.daily_readiness.ready");
+    expect(ownerHtml).toContain("garmin.training_alert.triggered");
+    expect(ownerHtml).toContain("已订阅 1 / 3 类事件");
+
+    const aliceSession = await createWebSession(db, alice.user_id, true);
+    const aliceCookie = aliceSession.cookieHeader.split(";")[0]!;
+    const aliceResp = await handleWebRoute(
+      new Request("https://garmin.example.com/portal", { headers: { Cookie: aliceCookie } }),
+      env,
+    );
+    expect(aliceResp?.status).toBe(200);
+    const aliceHtml = await aliceResp!.text();
+    expect(aliceHtml).toContain("已订阅 0 / 3 类事件");
+    expect(aliceHtml).toContain("America/Los_Angeles");
   });
 });
