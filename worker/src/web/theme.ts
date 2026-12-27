@@ -804,7 +804,7 @@ code {
   margin-top: 0.1rem;
 }
 
-/* Dot / Agent Prompt Builder */
+/* Agent Prompt Builder */
 .gc-event-card {
   background: var(--gc-surface-subtle);
   border: 1px solid var(--gc-border);
@@ -973,8 +973,8 @@ const UI_ENHANCE_SCRIPT = `<script>
     var presetBtn = e.target.closest('[data-prompt-preset]');
     if (presetBtn) {
       var presetId = presetBtn.getAttribute('data-prompt-preset');
-      var dataEl = document.getElementById('dot-prompt-presets');
-      var area = document.getElementById('dot-agent-prompt');
+      var dataEl = document.getElementById('agent-prompt-presets');
+      var area = document.getElementById('agent-event-prompt');
       if (dataEl && area && presetId) {
         try {
           var presets = JSON.parse(dataEl.textContent || '[]');
@@ -1106,8 +1106,8 @@ ${renderHead(title)}
         <a class="gc-nav-item" href="/portal#ai-connect">
           ${ICONS.sparkles}<span>接入 AI / MCP</span>
         </a>
-        <a class="gc-nav-item" href="/portal#dot-prompt">
-          ${ICONS.bell}<span>Dot 指令模板</span>
+        <a class="gc-nav-item" href="/portal#agent-prompt">
+          ${ICONS.bell}<span>Agent 指令模板</span>
         </a>
         <a class="gc-nav-item" href="/portal#privacy">
           ${ICONS.shield}<span>数据与隐私</span>

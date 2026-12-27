@@ -18,7 +18,7 @@ import { handleMcpHttpRequest } from "../src/mcp/handler";
 import { claimNextSyncRequest, enqueueSyncRequest, heartbeatSyncRequest, IngestBatchSchema, isSyncRequestActive, upsertIngestBatch } from "../src/repository";
 import { registerLoginAttempt, clearLoginFailures } from "../src/auth/login-rate-limit";
 import { isSameOriginPost } from "../src/web/security";
-import { buildDotAgentPromptPresets, serializeJsonForHtmlScript } from "../src/web/agent-prompts";
+import { buildAgentPromptPresets, serializeJsonForHtmlScript } from "../src/web/agent-prompts";
 import { handleWebRoute } from "../src/web/portal";
 import {
   acceptInviteAndCreateUser,
@@ -647,8 +647,8 @@ describe("Multi-tenant Family & Friends isolation (invites, encrypted tokens, MC
     expect(isSameOriginPost(noOriginOrReferer)).toBe(false);
   });
 
-  it("builds Dot event subscription prompts covering events, tools, and safe JSON escaping", () => {
-    const presets = buildDotAgentPromptPresets("Asia/Tokyo");
+  it("builds agent event subscription prompts covering events, tools, and safe JSON escaping", () => {
+    const presets = buildAgentPromptPresets("Asia/Tokyo");
     expect(presets.map((p) => p.id)).toEqual(["full", "workout_alerts", "alerts_only"]);
 
     const full = presets[0]!;
@@ -673,7 +673,7 @@ describe("Multi-tenant Family & Friends isolation (invites, encrypted tokens, MC
     expect(JSON.parse(escaped)).toEqual({ text: "</script>&<>" });
   });
 
-  it("renders copyable Dot prompt and per-user subscription state on /portal", async () => {
+  it("renders copyable agent prompt and per-user subscription state on /portal", async () => {
     const db = createSqliteD1();
     const env = makeTestEnv(db);
     const invite = await createInviteLink(db, "owner", "Alice", "Runner");
@@ -705,13 +705,17 @@ describe("Multi-tenant Family & Friends isolation (invites, encrypted tokens, MC
     );
     expect(ownerResp?.status).toBe(200);
     const ownerHtml = await ownerResp!.text();
-    expect(ownerHtml).toContain('id="dot-prompt"');
-    expect(ownerHtml).toContain('id="dot-agent-prompt"');
-    expect(ownerHtml).toContain('data-copy-target="dot-agent-prompt"');
+    expect(ownerHtml).toContain('id="agent-prompt"');
+    expect(ownerHtml).toContain('id="agent-event-prompt"');
+    expect(ownerHtml).toContain('data-copy-target="agent-event-prompt"');
+    expect(ownerHtml).toContain("Agent 事件订阅 Prompt");
+    expect(ownerHtml).toContain("活跃事件订阅");
     expect(ownerHtml).toContain("garmin.workout.completed");
     expect(ownerHtml).toContain("garmin.daily_readiness.ready");
     expect(ownerHtml).toContain("garmin.training_alert.triggered");
     expect(ownerHtml).toContain("已订阅 1 / 3 类事件");
+    expect(ownerHtml).not.toContain("Dot 订阅");
+    expect(ownerHtml).not.toContain("Dot Prompt");
 
     const aliceSession = await createWebSession(db, alice.user_id, true);
     const aliceCookie = aliceSession.cookieHeader.split(";")[0]!;

@@ -32,9 +32,9 @@ const LATEST_PROTOCOL_VERSION = "2026-07-28";
 const SERVER_INSTRUCTIONS = `You are connected to the user's personal Garmin China (garmin.cn) fitness & wellness dataset across all sport types (running, cycling, swimming, strength, hiking, racket sports, etc.), backed by a persistent AI Coach Memory store.
 Best practices when coaching the user:
 1. Always combine workout data (get_activity_detail / list_activities) with recovery context (get_daily_readiness / get_training_load_trends) and long-term coaching context (get_coach_memory) before giving training or recovery recommendations.
-2. When you learn important persistent facts (race goals, injuries/soreness, weekly plans, training preferences) or finish an important post-workout/weekly review, save a concise structured entry with save_coach_note so future conversations and ChatGPT Dots maintain continuity.
+2. When you learn important persistent facts (race goals, injuries/soreness, weekly plans, training preferences) or finish an important post-workout/weekly review, save a concise structured entry with save_coach_note so future conversations and autonomous agents maintain continuity.
 3. Mark resolved injuries or completed goals using update_coach_note_status.
-4. For proactive automation in ChatGPT Dots, subscribe to garmin.workout.completed, garmin.daily_readiness.ready, and garmin.training_alert.triggered via MCP Events.`;
+4. For proactive automation in MCP-Events-capable agents, subscribe to garmin.workout.completed, garmin.daily_readiness.ready, and garmin.training_alert.triggered via MCP Events.`;
 
 interface JsonRpcRequest {
   jsonrpc: "2.0";
@@ -215,7 +215,7 @@ const TOOLS: ToolDefinition[] = [
         content: { type: "string", minLength: 1 },
         action_items: { type: "array", items: { type: "string" } },
         tags: { type: "array", items: { type: "string" } },
-        created_by: { type: "string", description: "Client/agent identifier (e.g. 'chatgpt-dot', 'gemini')" },
+        created_by: { type: "string", description: "Client/agent identifier (e.g. 'agent', 'chatgpt-dot', 'gemini')" },
       },
       required: ["category", "title", "content"],
       additionalProperties: false,

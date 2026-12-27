@@ -27,7 +27,7 @@ export const MCP_EVENTS_CATALOG: McpEventDefinition[] = [
   {
     name: "garmin.workout.completed",
     description:
-      "Fired when a new Garmin workout/activity of any sport type is synced for this user. Use this to wake a Dot to review the workout, inspect splits/HR zones, check coach memory, and proactively give training & recovery advice.",
+      "Fired when a new Garmin workout/activity of any sport type is synced for this user. Use this to wake a subscribed agent to review the workout, inspect splits/HR zones, check coach memory, and proactively give training & recovery advice.",
     delivery: ["webhook"],
     supportedModes: ["webhook"],
     inputSchema: {
