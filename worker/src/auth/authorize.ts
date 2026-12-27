@@ -40,26 +40,26 @@ function renderConsentResponse(
          <input type="hidden" name="use_session" value="1" />
        </div>`
     : `<div class="gc-field">
-         <label class="gc-label" for="username">网关账号（亲友填用户名/邮箱，管理员填 <code>owner</code>）</label>
-         <input class="gc-input" id="username" name="username" type="text" autocomplete="username" placeholder="owner 或你的用户名/邮箱" required />
+         <label class="gc-label" for="username">用户名 / 邮箱</label>
+         <input class="gc-input" id="username" name="username" type="text" autocomplete="username" placeholder="用户名或邮箱" required />
        </div>
        <div class="gc-field">
-         <label class="gc-label" for="password">登录密码</label>
-         <input class="gc-input" id="password" name="password" type="password" autocomplete="current-password" placeholder="输入登录密码" required />
+         <label class="gc-label" for="password">密码</label>
+         <input class="gc-input" id="password" name="password" type="password" autocomplete="current-password" placeholder="密码" required />
        </div>`;
 
   const resp = renderAuthShell({
     title: "授权访问",
-    heading: "授权访问 Garmin 数据",
-    subtitle: "仅授权此 AI 客户端读取与管理<strong>你本人</strong>的运动健康数据与 AI 教练记忆",
+    heading: "授权访问",
+    subtitle: "允许该客户端访问你的 Garmin 数据",
     status,
-    rightActionHtml: `<a class="gc-btn gc-btn-ghost gc-btn-sm" href="/portal" target="_blank" style="color:#C5CBD4">个人控制台</a>`,
+    rightActionHtml: `<a class="gc-btn gc-btn-ghost gc-btn-sm" href="/portal" target="_blank" style="color:#C5CBD4">控制台</a>`,
     bodyHtml: `
       ${errorBanner}
       ${loopbackWarning}
       <div class="gc-info-panel">
         <div class="gc-info-row">
-          <span class="gc-info-k">请求接入的客户端</span>
+          <span class="gc-info-k">客户端</span>
           <div style="display:flex;align-items:center;justify-content:space-between;gap:.5rem;flex-wrap:wrap;margin-top:.15rem">
             <strong style="font-size:1rem">${esc(desc.clientName)}</strong>
             ${domainBadge}
@@ -70,7 +70,7 @@ function renderConsentResponse(
           <div><code>${esc(desc.redirectHost)}</code></div>
         </div>
         <div class="gc-info-row">
-          <span class="gc-info-k">申请权限范围</span>
+          <span class="gc-info-k">权限范围</span>
           <div class="gc-actions" style="margin-top:.2rem">${scopesHtml}</div>
         </div>
       </div>
@@ -80,12 +80,9 @@ function renderConsentResponse(
         ${authInputs}
         <div class="gc-actions" style="margin-top:1.1rem">
           <button class="gc-btn gc-btn-outlined" style="flex:1" type="submit" name="decision" value="deny" formnovalidate>拒绝</button>
-          <button class="gc-btn gc-btn-primary" style="flex:1.4" type="submit" name="decision" value="approve">批准授权</button>
+          <button class="gc-btn gc-btn-primary" style="flex:1.4" type="submit" name="decision" value="approve">批准</button>
         </div>
       </form>
-      <p class="gc-small" style="margin:1.05rem 0 0;text-align:center">
-        还没绑定 Garmin 账号？先前往 <a href="/portal" target="_blank">个人控制台</a> 完成绑定。
-      </p>
     `,
   });
 
@@ -173,12 +170,11 @@ export async function handleAuthorizeRequest(request: Request, env: Env): Promis
 
     if (!authedUser) {
       return renderAuthShell({
-        title: "登录验证失败",
+        title: "验证失败",
         heading: "账号或密码不正确",
-        subtitle: "请重新输入你的网关账号和密码以完成 OAuth 授权。",
         status: 401,
         bodyHtml: `
-          <div class="gc-alert gc-alert-err">验证未通过，请确认用户名（管理员为 <code>owner</code>）及密码是否正确。</div>
+          <div class="gc-alert gc-alert-err">请核对账号与密码后重试。</div>
           <form method="POST" action="/authorize">
             <input type="hidden" name="handle" value="${esc(handle)}" />
             <div class="gc-field">
@@ -191,7 +187,7 @@ export async function handleAuthorizeRequest(request: Request, env: Env): Promis
             </div>
             <div class="gc-actions">
               <button class="gc-btn gc-btn-outlined" style="flex:1" type="submit" name="decision" value="deny" formnovalidate>取消</button>
-              <button class="gc-btn gc-btn-primary" style="flex:1.4" type="submit" name="decision" value="approve">重试批准</button>
+              <button class="gc-btn gc-btn-primary" style="flex:1.4" type="submit" name="decision" value="approve">重试</button>
             </div>
           </form>
         `,

@@ -975,14 +975,12 @@ const UI_ENHANCE_SCRIPT = `<script>
       var presetId = presetBtn.getAttribute('data-prompt-preset');
       var dataEl = document.getElementById('dot-prompt-presets');
       var area = document.getElementById('dot-agent-prompt');
-      var summaryEl = document.getElementById('dot-prompt-summary');
       if (dataEl && area && presetId) {
         try {
           var presets = JSON.parse(dataEl.textContent || '[]');
           var matched = presets.find(function(item){ return item.id === presetId; });
           if (matched) {
             area.value = matched.prompt;
-            if (summaryEl) summaryEl.textContent = matched.summary || '';
             document.querySelectorAll('[data-prompt-preset]').forEach(function(btn){
               var active = btn.getAttribute('data-prompt-preset') === presetId;
               btn.classList.toggle('active', active);
@@ -1209,7 +1207,7 @@ ${renderHead(title)}
       </section>
     </main>
     <footer class="gc-auth-footer">
-      ${footerHtml || "Garmin Connect MCP · 私有亲友共享运动健康网关 · AES-256-GCM 加密与多租户隔离"}
+      ${footerHtml || "Garmin Connect MCP"}
     </footer>
   </div>
   ${UI_ENHANCE_SCRIPT}
