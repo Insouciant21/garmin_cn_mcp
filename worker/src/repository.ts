@@ -546,7 +546,7 @@ export async function upsertIngestBatch(
   writes.push(db
     .prepare(
       `UPDATE users
-       SET garmin_token_status = ?, garmin_last_error = NULL, garmin_last_sync_at = ?, updated_at = ?
+       SET garmin_token_status = ?, garmin_last_error = NULL, garmin_consecutive_errors = 0, garmin_last_sync_at = ?, updated_at = ?
        WHERE user_id = ? AND ${guard}`,
     )
     .bind(batch.token_status, batch.synced_at, nowIso, userId, ...leaseArgs));

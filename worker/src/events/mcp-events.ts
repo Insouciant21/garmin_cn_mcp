@@ -134,6 +134,38 @@ export const MCP_EVENTS_CATALOG: McpEventDefinition[] = [
       required: ["alert_type", "severity", "summary"],
     },
   },
+  {
+    name: "garmin.sync.attention_required",
+    description:
+      "Fired when this user's Garmin connection needs attention: login token expired (auth_expired), 3+ consecutive sync failures (repeated_errors), or no successful sync for over 6 hours (sync_stalled). Capped at once per reason per 24 hours. Tell the user to re-bind or check sync status using rebind_url.",
+    delivery: ["webhook"],
+    supportedModes: ["webhook"],
+    inputSchema: {
+      type: "object",
+      properties: {
+        reason: {
+          type: "string",
+          enum: ["auth_expired", "repeated_errors", "sync_stalled"],
+          description: "Optional filter: only receive specific sync attention reasons",
+        },
+      },
+      additionalProperties: false,
+    },
+    payloadSchema: {
+      type: "object",
+      properties: {
+        reason: { type: "string", enum: ["auth_expired", "repeated_errors", "sync_stalled"] },
+        severity: { type: "string", enum: ["warning", "high"] },
+        summary: { type: "string" },
+        last_error: { type: ["string", "null"] },
+        last_sync_at: { type: ["string", "null"] },
+        hours_since_sync: { type: ["number", "null"] },
+        rebind_url: { type: "string" },
+        portal_url: { type: "string" },
+      },
+      required: ["reason", "severity", "summary", "rebind_url"],
+    },
+  },
 ];
 
 const CATALOG_NAMES = new Set(MCP_EVENTS_CATALOG.map((e) => e.name));
@@ -612,6 +644,14 @@ export function matchesEventFilters(
     ) {
       return false;
     }
+  }
+
+  if (
+    eventName === "garmin.sync.attention_required" &&
+    typeof filters.reason === "string" &&
+    String(data.reason ?? "") !== filters.reason
+  ) {
+    return false;
   }
 
   return true;

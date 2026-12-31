@@ -40,6 +40,7 @@ export interface UserRow {
   garmin_token_status: string;
   garmin_last_error: string | null;
   garmin_last_sync_at: string | null;
+  garmin_consecutive_errors?: number;
   pat_hash: string | null;
   pat_prefix: string | null;
   status: string;

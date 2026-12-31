@@ -121,7 +121,7 @@ ssh <user>@<your-syncer-host> "cd /opt/garmin-cn-syncer && docker compose up -d 
 
 1. **管理员发邀请**：登录 `https://garmin.example.com/admin`（账号 `owner`），生成一次性专属邀请链接发给亲友。
 2. **亲友自助绑定 Garmin**：打开邀请链接注册个人账号后，在 `https://garmin.example.com/portal` 选择 `garmin.cn` 或 `garmin.com` 完成登录（支持两步验证 MFA），系统会自动在后台回填近 365 天数据。
-3. **接入支持 OAuth 的 MCP 客户端 / Agent**：添加自定义远程 MCP 连接器，URL 填写 `https://garmin.example.com/mcp`，认证选择 **OAuth**，使用个人网关账号批准授权即可启用工具调用与 MCP Events 实时推送（`garmin.workout.completed`、`garmin.daily_readiness.ready`、`garmin.training_alert.triggered`），并在 `/portal#agent-prompt` 一键复制事件订阅 Prompt。
+3. **接入支持 OAuth 的 MCP 客户端 / Agent**：添加自定义远程 MCP 连接器，URL 填写 `https://garmin.example.com/mcp`，认证选择 **OAuth**，使用个人网关账号批准授权即可启用工具调用与 MCP Events 实时推送（`garmin.workout.completed`、`garmin.daily_readiness.ready`、`garmin.training_alert.triggered`、`garmin.sync.attention_required`），并在 `/portal#agent-prompt` 一键复制事件订阅 Prompt。
 4. **接入 Gemini / Antigravity / 其他 MCP 客户端**：可在 `/portal` 生成个人专属 PAT Token，通过 `Authorization: Bearer <PAT>` 访问同一 MCP 端点。
 
 ---
