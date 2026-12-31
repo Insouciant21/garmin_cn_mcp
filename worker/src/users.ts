@@ -302,6 +302,7 @@ export async function saveUserGarminTokens(
          garmin_token_version = ?,
          garmin_token_status = 'ok',
          garmin_last_error = NULL,
+         garmin_consecutive_errors = 0,
          updated_at = ?
      WHERE user_id = ?`,
       ).bind(input.isCn ? 1 : 0, input.garminEmail ?? null, enc, tokenVersion, nowIso, userId)
@@ -310,14 +311,14 @@ export async function saveUserGarminTokens(
           `UPDATE users
            SET garmin_is_cn = ?, garmin_email = COALESCE(?, garmin_email),
                garmin_tokens_enc = ?, garmin_token_version = ?, garmin_token_status = 'ok',
-               garmin_last_error = NULL, updated_at = ?
+               garmin_last_error = NULL, garmin_consecutive_errors = 0, updated_at = ?
            WHERE user_id = ? AND garmin_token_version IS NULL AND garmin_tokens_enc IS NULL`,
         ).bind(input.isCn ? 1 : 0, input.garminEmail ?? null, enc, tokenVersion, nowIso, userId)
       : env.DB.prepare(
           `UPDATE users
            SET garmin_is_cn = ?, garmin_email = COALESCE(?, garmin_email),
                garmin_tokens_enc = ?, garmin_token_version = ?, garmin_token_status = 'ok',
-               garmin_last_error = NULL, updated_at = ?
+               garmin_last_error = NULL, garmin_consecutive_errors = 0, updated_at = ?
            WHERE user_id = ? AND garmin_token_version = ? AND garmin_tokens_enc IS NOT NULL`,
         ).bind(input.isCn ? 1 : 0, input.garminEmail ?? null, enc, tokenVersion, nowIso, userId, expectedTokenVersion);
   if (expectedTokenVersion === undefined) {
@@ -376,19 +377,23 @@ export async function updateUserSyncHealth(
   tokenStatus: string,
   lastError: string | null,
   tokenVersion: string | null,
-) {
+): Promise<UserRow | null> {
   const nowIso = new Date().toISOString();
-  const result = await db
+  const user = await db
     .prepare(
       `UPDATE users
        SET garmin_token_status = ?,
            garmin_last_error = ?,
+           garmin_consecutive_errors = CASE WHEN ? = 'ok' THEN 0 ELSE garmin_consecutive_errors + 1 END,
            updated_at = ?
-       WHERE user_id = ? AND ${currentGarminBinding}`,
+       WHERE user_id = ? AND ${currentGarminBinding}
+       RETURNING *`,
     )
-    .bind(tokenStatus, lastError, nowIso, userId, tokenVersion)
-    .run();
-  return Boolean(result.meta.changes);
+    .bind(tokenStatus, lastError, tokenStatus, nowIso, userId, tokenVersion)
+    .first<UserRow>();
+  if (!user || user.status !== "active") return null;
+  if ((user.garmin_token_version ?? null) !== tokenVersion) return null;
+  return user;
 }
 
 export async function setUserStatus(
@@ -430,6 +435,7 @@ export async function wipeUserGarminData(db: D1Database, userId: string): Promis
              garmin_email = NULL,
              garmin_token_status = 'unlinked',
              garmin_last_error = NULL,
+             garmin_consecutive_errors = 0,
              garmin_last_sync_at = NULL,
              updated_at = ?
          WHERE user_id = ?`,

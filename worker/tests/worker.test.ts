@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { computeAerobicDecoupling, detectTrainingAlerts } from "../src/analytics";
 import {
   decryptSecret,
@@ -41,11 +41,13 @@ function createSqliteD1(): D1Database {
   const m3 = readFileSync(new URL("../migrations/0003_sync_request_lease.sql", import.meta.url), "utf8");
   const m4 = readFileSync(new URL("../migrations/0004_login_limits_and_token_versions.sql", import.meta.url), "utf8");
   const m5 = readFileSync(new URL("../migrations/0005_sync_request_heartbeat.sql", import.meta.url), "utf8");
+  const m6 = readFileSync(new URL("../migrations/0006_sync_attention.sql", import.meta.url), "utf8");
   sqlite.exec(m1);
   sqlite.exec(m2);
   sqlite.exec(m3);
   sqlite.exec(m4);
   sqlite.exec(m5);
+  sqlite.exec(m6);
 
   const makeStmt = (sql: string, boundArgs: unknown[] = []): D1PreparedStatement =>
     ({
@@ -665,7 +667,10 @@ describe("Multi-tenant Family & Friends isolation (invites, encrypted tokens, MC
     expect(workoutAlerts.events).toEqual([
       "garmin.workout.completed",
       "garmin.training_alert.triggered",
+      "garmin.sync.attention_required",
     ]);
+    expect(full.prompt).toContain("garmin.sync.attention_required");
+    expect(presets[2]!.prompt).toContain("garmin.sync.attention_required");
     expect(workoutAlerts.prompt).toContain("min_duration_min");
 
     const escaped = serializeJsonForHtmlScript({ text: "</script>&<>" });
@@ -713,7 +718,7 @@ describe("Multi-tenant Family & Friends isolation (invites, encrypted tokens, MC
     expect(ownerHtml).toContain("garmin.workout.completed");
     expect(ownerHtml).toContain("garmin.daily_readiness.ready");
     expect(ownerHtml).toContain("garmin.training_alert.triggered");
-    expect(ownerHtml).toContain("已订阅 1 / 3 类事件");
+    expect(ownerHtml).toContain("已订阅 1 / 4 类事件");
     expect(ownerHtml).not.toContain("Dot 订阅");
     expect(ownerHtml).not.toContain("Dot Prompt");
 
@@ -725,7 +730,114 @@ describe("Multi-tenant Family & Friends isolation (invites, encrypted tokens, MC
     );
     expect(aliceResp?.status).toBe(200);
     const aliceHtml = await aliceResp!.text();
-    expect(aliceHtml).toContain("已订阅 0 / 3 类事件");
+    expect(aliceHtml).toContain("已订阅 0 / 4 类事件");
+    expect(aliceHtml).toContain("garmin.sync.attention_required");
     expect(aliceHtml).toContain("America/Los_Angeles");
+  });
+  it("emits garmin.sync.attention_required with 24h per-reason cooldown, filters, and rebind fencing", async () => {
+    const relayPosts: Array<{ url: string; body: string }> = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/auth/webhook")) {
+        relayPosts.push(JSON.parse(String(init?.body)));
+        return Response.json({ status: 200, ok: true, body: "ok" });
+      }
+      return Response.json({ challenge: JSON.parse(String(init?.body ?? "{}")).challenge });
+    });
+
+    try {
+      const db = createSqliteD1();
+      const env = { ...makeTestEnv(db), SYNC_AUTH_URL: "https://syncer.example.com", MCP_ISSUER: "https://garmin.example.com" };
+      const whSecret = `whsec_${toBase64(new TextEncoder().encode("0123456789abcdef0123456789abcdef"))}`;
+      await mcpRpc(
+        env,
+        OWNER_AUTH,
+        "events/subscribe",
+        {
+          name: "garmin.sync.attention_required",
+          arguments: {},
+          delivery: { mode: "webhook", url: "https://connectors.api.openai.com/owner-sync", secret: whSecret },
+        },
+        async (_url, init) => Response.json({ challenge: JSON.parse(String(init?.body)).challenge }),
+      );
+
+      await saveUserGarminTokens(env, "owner", { rawTokensJson: "{}", isCn: true, garminEmail: "a@b.c" });
+      const initialVer = (await getUserDecryptedGarminTokens(env, "owner"))!.token_version;
+
+      // 1. auth_expired fires once; a second immediate auth_expired is suppressed by 24h cooldown
+      const r1 = await signedInternalCall(env, "/internal/syncer-status", "POST", {
+        user_id: "owner", token_status: "auth_expired", last_error: "401 Unauthorized", token_version: initialVer,
+      });
+      expect(r1.status).toBe(200);
+      const r2 = await signedInternalCall(env, "/internal/syncer-status", "POST", {
+        user_id: "owner", token_status: "auth_expired", last_error: "401 Unauthorized again", token_version: initialVer,
+      });
+      expect(r2.status).toBe(200);
+
+      const authDeliveries = relayPosts.filter((p) => JSON.parse(p.body).data?.reason === "auth_expired");
+      expect(authDeliveries.length).toBe(1);
+      const firstAuthPayload = JSON.parse(authDeliveries[0]!.body);
+      expect(firstAuthPayload.name).toBe("garmin.sync.attention_required");
+      expect(firstAuthPayload.data.severity).toBe("high");
+      expect(firstAuthPayload.data.rebind_url).toBe("https://garmin.example.com/portal#garmin-link");
+
+      // /portal highlights expired status in Chinese and renders rebind banner
+      const ownerSession = await createWebSession(db, "owner", true);
+      const cookie = ownerSession.cookieHeader.split(";")[0]!;
+      const page = await handleWebRoute(new Request("https://garmin.example.com/portal", { headers: { Cookie: cookie } }), env);
+      const html = await page!.text();
+      expect(html).toContain("登录过期 · 需重绑");
+      expect(html).toContain("Garmin 登录已过期");
+      expect(html).toContain("/portal#garmin-link");
+
+      // 2. repeated_errors requires 3 consecutive failures and respects its own cooldown
+      relayPosts.length = 0;
+      for (let i = 0; i < 3; i++) {
+        const rr = await signedInternalCall(env, "/internal/syncer-status", "POST", {
+          user_id: "owner", token_status: "error", last_error: "boom", token_version: initialVer,
+        });
+        expect(rr.status).toBe(200);
+      }
+      const errDeliveries = relayPosts.filter((p) => JSON.parse(p.body).data?.reason === "repeated_errors");
+      expect(errDeliveries.length).toBe(1);
+      expect(await db.prepare("SELECT garmin_consecutive_errors FROM users WHERE user_id = 'owner'").first<number>("garmin_consecutive_errors")).toBe(5);
+
+      // 3. Stalled sync evaluation triggers after 6h and dedupes on repeat run
+      relayPosts.length = 0;
+      const eightHoursAgo = new Date(Date.now() - 8 * 3600 * 1000).toISOString();
+      await db.prepare("UPDATE users SET garmin_last_sync_at = ?, garmin_token_status = 'ok' WHERE user_id = 'owner'").bind(eightHoursAgo).run();
+      const { evaluateStalledSyncs } = await import("../src/events/sync-attention");
+      expect((await evaluateStalledSyncs({ env })).alerted).toBe(1);
+      expect((await evaluateStalledSyncs({ env })).alerted).toBe(0);
+
+      // 4. Reason filter subscription skips other reasons
+      relayPosts.length = 0;
+      await db.prepare("DELETE FROM mcp_events_log WHERE event_name = 'garmin.sync.attention_required'").run();
+      await mcpRpc(
+        env,
+        OWNER_AUTH,
+        "events/subscribe",
+        {
+          name: "garmin.sync.attention_required",
+          arguments: { reason: "sync_stalled" },
+          delivery: { mode: "webhook", url: "https://connectors.api.openai.com/owner-stall-only", secret: whSecret },
+        },
+        async (_url, init) => Response.json({ challenge: JSON.parse(String(init?.body)).challenge }),
+      );
+      await signedInternalCall(env, "/internal/syncer-status", "POST", {
+        user_id: "owner", token_status: "auth_expired", last_error: "401", token_version: initialVer,
+      });
+      expect(relayPosts.filter((p) => JSON.parse(p.body).data?.reason === "auth_expired").length).toBe(1);
+      expect(relayPosts.filter((p) => p.url.includes("owner-stall-only")).length).toBe(0);
+
+      // 5. Rebinding fences out late failure status reports from old token version
+      await saveUserGarminTokens(env, "owner", { rawTokensJson: "{}", isCn: true, garminEmail: "a@b.c" });
+      const stale = await signedInternalCall(env, "/internal/syncer-status", "POST", {
+        user_id: "owner", token_status: "auth_expired", last_error: "stale", token_version: initialVer,
+      });
+      expect(stale.status).toBe(409);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

@@ -77,7 +77,14 @@ function renderTokenPill(status: string | null | undefined): string {
   if (!status || status === "unlinked") {
     return `<span class="gc-pill gc-pill-warn"><span class="gc-pill-dot"></span>未绑定</span>`;
   }
-  return `<span class="gc-pill gc-pill-err"><span class="gc-pill-dot"></span>${esc(status)}</span>`;
+  const labels: Record<string, string> = {
+    auth_expired: "登录过期 · 需重绑",
+    error: "同步异常",
+    rate_limited: "限流退避中",
+  };
+  const label = labels[status] ?? status;
+  const cls = status === "rate_limited" ? "gc-pill-warn" : "gc-pill-err";
+  return `<span class="gc-pill ${cls}"><span class="gc-pill-dot"></span>${esc(label)}</span>`;
 }
 
 async function callSyncAuth(
@@ -778,7 +785,14 @@ export async function handleWebRoute(request: Request, env: Env): Promise<Respon
                  </div>`
               : ""
           }
-          ${user.garmin_last_error ? `<div class="gc-alert gc-alert-err"><strong>同步报错：</strong>${esc(user.garmin_last_error)}</div>` : ""}
+          ${
+            user.garmin_token_status === "auth_expired"
+              ? `<div class="gc-alert gc-alert-err"><strong>Garmin 登录已过期</strong>，数据同步已暂停。<a href="/portal#garmin-link">重新登录绑定 →</a></div>`
+              : user.garmin_token_status !== "ok" && user.garmin_token_status !== "unlinked"
+                ? `<div class="gc-alert gc-alert-err"><strong>同步状态异常（${esc(user.garmin_token_status)}）</strong>，系统会自动重试；持续未恢复请检查下方报错。</div>`
+                : ""
+          }
+          ${user.garmin_last_error ? `<div class="gc-alert gc-alert-err"><strong>最近同步报错：</strong>${esc(user.garmin_last_error)}</div>` : ""}
 
           ${glanceHtml}
 
@@ -817,7 +831,7 @@ export async function handleWebRoute(request: Request, env: Env): Promise<Respon
 
           <section id="garmin-link" class="gc-card">
             <div class="gc-card-head">
-              <h2 class="gc-card-title">${ICONS.watch}<span>${user.garmin_token_status === "ok" ? "重新绑定 Garmin" : "绑定 Garmin"}</span></h2>
+              <h2 class="gc-card-title">${ICONS.watch}<span>${user.garmin_token_status === "ok" ? "重新绑定 Garmin" : user.garmin_token_status === "unlinked" ? "绑定 Garmin" : "重新登录绑定 Garmin"}</span></h2>
               ${renderTokenPill(user.garmin_token_status)}
             </div>
             <div class="gc-card-body">
@@ -884,7 +898,7 @@ export async function handleWebRoute(request: Request, env: Env): Promise<Respon
               </span>
             </div>
             <div class="gc-card-body">
-              <div class="gc-grid-3">
+              <div class="gc-grid-4">
                 ${AGENT_EVENT_GUIDE.map((item) => {
                   const subscribed = activeEventSet.has(item.name);
                   return `<div class="gc-event-card">

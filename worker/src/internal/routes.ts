@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { encryptSecret, randomId, verifyIngestSignature } from "../crypto";
 import { emitMcpEvent, redeliverEventById } from "../events/mcp-events";
+import { evaluateSyncFailureAttention } from "../events/sync-attention";
 import {
   claimNextSyncRequest,
   completeSyncRequest,
@@ -256,14 +257,28 @@ export async function handleInternalRoute(
     if (!parsed.success) {
       return Response.json({ error: "Invalid status payload" }, { status: 400 });
     }
-    const updated = await updateUserSyncHealth(
+    const updatedUser = await updateUserSyncHealth(
       env.DB,
       parsed.data.user_id,
       parsed.data.token_status,
       parsed.data.last_error ?? null,
       parsed.data.token_version ?? null,
     );
-    if (!updated) return Response.json({ error: "Garmin binding changed" }, { status: 409 });
+    if (!updatedUser) return Response.json({ error: "Garmin binding changed" }, { status: 409 });
+    if (parsed.data.token_status !== "ok") {
+      ctx.waitUntil(
+        evaluateSyncFailureAttention({
+          env,
+          userId: updatedUser.user_id,
+          tokenStatus: parsed.data.token_status,
+          lastError: parsed.data.last_error ?? null,
+          lastSyncAt: updatedUser.garmin_last_sync_at,
+          consecutiveErrors: updatedUser.garmin_consecutive_errors ?? 0,
+        }).catch((err) => {
+          console.error("[mcp] sync attention evaluation failed", err);
+        }),
+      );
+    }
     return Response.json({ ok: true });
   }
 

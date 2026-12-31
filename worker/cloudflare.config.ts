@@ -16,7 +16,7 @@ export default defineConfig({
 		],
 		triggers: [
 			triggers.scheduled({
-				schedule: "0 */6 * * *",
+				schedule: "*/30 * * * *",
 			}),
 		],
 		env: {

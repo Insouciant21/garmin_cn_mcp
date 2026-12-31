@@ -1,6 +1,7 @@
 import OAuthProvider, { type OAuthResourceContext } from "@cloudflare/workers-oauth-provider";
 import { handleAuthorizeRequest } from "./auth/authorize";
 import { purgeExpiredSubscriptions } from "./events/mcp-events";
+import { evaluateStalledSyncs, purgeOldSyncAttentionEvents } from "./events/sync-attention";
 import { handleInternalRoute } from "./internal/routes";
 import { handleMcpHttpRequest } from "./mcp/handler";
 import { expireSyncRequests } from "./repository";
@@ -104,12 +105,21 @@ export default {
     return getProvider(env).fetch(request, env, ctx);
   },
 
-  async scheduled(_controller: ScheduledController, env: Env, _ctx: ExecutionContext): Promise<void> {
-    await Promise.all([
-      getProvider(env).purgeExpiredData(env),
+  async scheduled(controller: ScheduledController, env: Env, _ctx: ExecutionContext): Promise<void> {
+    const hourUtc = new Date(controller.scheduledTime ?? Date.now()).getUTCHours();
+    const minuteUtc = new Date(controller.scheduledTime ?? Date.now()).getUTCMinutes();
+    const tasks: Promise<unknown>[] = [
       purgeExpiredSubscriptions(env.DB),
       purgeExpiredSessions(env.DB),
       expireSyncRequests(env.DB).run(),
-    ]);
+      purgeOldSyncAttentionEvents(env.DB),
+      evaluateStalledSyncs({ env }).catch((err) => {
+        console.error("[mcp] stalled sync evaluation failed", err);
+      }),
+    ];
+    if (hourUtc % 6 === 0 && minuteUtc === 0) {
+      tasks.push(getProvider(env).purgeExpiredData(env));
+    }
+    await Promise.all(tasks);
   },
 };

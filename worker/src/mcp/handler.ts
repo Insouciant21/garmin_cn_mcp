@@ -34,7 +34,7 @@ Best practices when coaching the user:
 1. Always combine workout data (get_activity_detail / list_activities) with recovery context (get_daily_readiness / get_training_load_trends) and long-term coaching context (get_coach_memory) before giving training or recovery recommendations.
 2. When you learn important persistent facts (race goals, injuries/soreness, weekly plans, training preferences) or finish an important post-workout/weekly review, save a concise structured entry with save_coach_note so future conversations and autonomous agents maintain continuity.
 3. Mark resolved injuries or completed goals using update_coach_note_status.
-4. For proactive automation in MCP-Events-capable agents, subscribe to garmin.workout.completed, garmin.daily_readiness.ready, and garmin.training_alert.triggered via MCP Events.`;
+4. For proactive automation in MCP-Events-capable agents, subscribe to garmin.workout.completed, garmin.daily_readiness.ready, garmin.training_alert.triggered, and garmin.sync.attention_required via MCP Events. On garmin.sync.attention_required, notify the user promptly with rebind_url so they can re-bind Garmin or check sync status.`;
 
 interface JsonRpcRequest {
   jsonrpc: "2.0";
