@@ -840,4 +840,54 @@ describe("Multi-tenant Family & Friends isolation (invites, encrypted tokens, MC
       vi.unstubAllGlobals();
     }
   });
+
+  it("uses redirect: 'manual' and rejects 3xx responses on the webhook egress relay", async () => {
+    const db = createSqliteD1();
+    const env = { ...makeTestEnv(db), SYNC_AUTH_URL: "https://syncer.example.com" };
+    const whSecret = `whsec_${toBase64(new TextEncoder().encode("0123456789abcdef0123456789abcdef"))}`;
+    const seenRedirects: Array<RequestRedirect | undefined> = [];
+
+    // 1. Relay returning 302 must be rejected without following redirects
+    vi.stubGlobal("fetch", async (_input: RequestInfo | URL, init?: RequestInit) => {
+      seenRedirects.push(init?.redirect);
+      return new Response(null, { status: 302, headers: { Location: "https://evil.example.com" } });
+    });
+    try {
+      const failed = await mcpRpc(env, OWNER_AUTH, "events/subscribe", {
+        name: "garmin.sync.attention_required",
+        arguments: {},
+        delivery: { mode: "webhook", url: "https://connectors.api.openai.com/owner-relay", secret: whSecret },
+      });
+      expect(failed.json.error?.code).toBe(-32015);
+      expect(failed.json.error?.message).toContain("disallowed redirect HTTP 302");
+      expect(seenRedirects).toEqual(["manual"]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    // 2. Relay returning 200 with valid challenge echo succeeds with redirect: "manual"
+    seenRedirects.length = 0;
+    vi.stubGlobal("fetch", async (_input: RequestInfo | URL, init?: RequestInit) => {
+      seenRedirects.push(init?.redirect);
+      const relayPayload = JSON.parse(String(init?.body)) as { body: string };
+      const inner = JSON.parse(relayPayload.body) as { challenge: string };
+      return Response.json({
+        status: 200,
+        ok: true,
+        body: JSON.stringify({ challenge: inner.challenge }),
+      });
+    });
+    try {
+      const ok = await mcpRpc(env, OWNER_AUTH, "events/subscribe", {
+        name: "garmin.sync.attention_required",
+        arguments: {},
+        delivery: { mode: "webhook", url: "https://connectors.api.openai.com/owner-relay", secret: whSecret },
+      });
+      expect(ok.json.error).toBeUndefined();
+      expect(ok.json.result?.subscriptionId).toBeTruthy();
+      expect(seenRedirects).toEqual(["manual"]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
