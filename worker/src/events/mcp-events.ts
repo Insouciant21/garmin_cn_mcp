@@ -372,10 +372,13 @@ async function postWebhook(
   );
   const relayResponse = await fetch(`${baseUrl}${path}`, {
     method: "POST",
-    redirect: "error",
+    redirect: "manual",
     headers: signedHeaders,
     body: relayBody,
   });
+  if (relayResponse.status >= 300 && relayResponse.status < 400) {
+    throw new Error(`Webhook egress relay received disallowed redirect HTTP ${relayResponse.status}`);
+  }
   const relayText = await relayResponse.text().catch(() => "");
   if (!relayResponse.ok) {
     throw new Error(`Webhook egress relay failed (HTTP ${relayResponse.status})`);
